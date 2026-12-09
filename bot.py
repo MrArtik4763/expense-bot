@@ -36,6 +36,9 @@ log = logging.getLogger("expense_bot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.getenv("DATABASE_PATH", "expenses.db")
+YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "")
+YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "")
+YANDEX_MODEL = os.getenv("YANDEX_MODEL", "aliceai-llm-flash")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3")
@@ -206,8 +209,11 @@ def parse_operation(text: str, base_currency: str):
     return {"type": "income" if is_income else "expense",
             "amount": amount, "currency": currency, "description": desc}
 
+def ai_configured():
+    return bool((YANDEX_API_KEY and YANDEX_FOLDER_ID) or GROQ_API_KEY)
+
 async def categorize(user_id: int, description: str):
-    """(category_id, source): правила -> Groq с созданием категории -> Прочее."""
+    """(category_id, source): правила -> Yandex/Groq с созданием категории -> Прочее."""
     cats = await get_categories(user_id)
     low = description.lower()
     async with aiosqlite.connect(DB_PATH) as db:
@@ -220,8 +226,8 @@ async def categorize(user_id: int, description: str):
             return cat_id, "rules"
 
     fallback = next((c[0] for c in cats if c[1] == "Прочее"), cats[0][0])
-    if GROQ_API_KEY:
-        suggestion = await groq_categorize(description, cats)
+    if ai_configured():
+        suggestion = await ai_categorize(description, cats)
         if suggestion:
             name = suggestion["category"]
             existing = next((c for c in cats if c[1].casefold() == name.casefold()), None)
@@ -241,9 +247,9 @@ async def categorize(user_id: int, description: str):
             return cat_id, "ai_new"
     return fallback, "fallback"
 
-async def groq_categorize(description: str, cats):
+def category_prompt(description: str, cats):
     names = [c[1] for c in cats]
-    prompt = (
+    return (
         "Ты распределяешь расходы личного финансового бота по категориям.\n"
         f"Трата: «{description}»\nСуществующие категории: {', '.join(names)}\n"
         "Сначала попробуй выбрать одну из существующих категорий. Если ни одна реально не подходит, "
@@ -251,15 +257,9 @@ async def groq_categorize(description: str, cats):
         "бренда или магазина: например, для учебников подойдёт «Образование», для ветеринара — «Питомцы».\n"
         "Верни строго JSON: {\"category\": \"название\", \"emoji\": \"один подходящий эмодзи\"}."
     )
+
+def parse_category_suggestion(content: str):
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post("https://api.groq.com/openai/v1/chat/completions",
-                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                              json={"model": GROQ_MODEL, "temperature": 0,
-                                    "response_format": {"type": "json_object"},
-                                    "messages": [{"role": "user", "content": prompt}]}) as r:
-                data = await r.json()
-        content = data["choices"][0]["message"]["content"]
         obj = json.loads(re.search(r"\{.*\}", content, re.S).group(0))
         name = re.sub(r"\s+", " ", str(obj.get("category", ""))).strip()
         name = re.sub(r"[<>]", "", name).strip()
@@ -269,9 +269,103 @@ async def groq_categorize(description: str, cats):
         if not emoji or len(emoji) > 8 or any(ch.isalnum() for ch in emoji):
             emoji = "🏷"
         return {"category": name, "emoji": emoji}
+    except (AttributeError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+async def yandex_categorize(description: str, cats):
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+            async with s.post(
+                    "https://ai.api.cloud.yandex.net/v1/chat/completions",
+                    headers={"Authorization": f"Api-Key {YANDEX_API_KEY}",
+                             "x-folder-id": YANDEX_FOLDER_ID},
+                    json={"model": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}",
+                          "temperature": 0, "max_tokens": 200,
+                          "messages": [{"role": "user",
+                                        "content": category_prompt(description, cats)}]}) as r:
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    log.warning("yandex categorize HTTP %s: %s", r.status, data)
+                    return None
+        return parse_category_suggestion(data["choices"][0]["message"]["content"])
+    except Exception as e:
+        log.warning("yandex categorize error: %s", e)
+        return None
+
+async def groq_categorize(description: str, cats):
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                              json={"model": GROQ_MODEL, "temperature": 0,
+                                    "response_format": {"type": "json_object"},
+                                    "messages": [{"role": "user",
+                                                  "content": category_prompt(description, cats)}]}) as r:
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    log.warning("groq categorize HTTP %s: %s", r.status, data)
+                    return None
+        return parse_category_suggestion(data["choices"][0]["message"]["content"])
     except Exception as e:
         log.warning("groq categorize error: %s", e)
         return None
+
+async def ai_categorize(description: str, cats):
+    """Сначала доступный в РБ Yandex AI, затем Groq как резерв."""
+    if YANDEX_API_KEY and YANDEX_FOLDER_ID:
+        suggestion = await yandex_categorize(description, cats)
+        if suggestion:
+            return suggestion
+    if GROQ_API_KEY:
+        return await groq_categorize(description, cats)
+    return None
+
+async def yandex_transcribe(audio: bytes):
+    """Короткое Telegram OGG/Opus -> текст через Yandex SpeechKit."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            async with s.post(
+                    "https://stt.api.cloud.yandex.net/speech/v1/stt:recognize",
+                    headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
+                    params={"lang": "ru-RU", "format": "oggopus", "rawResults": "false"},
+                    data=audio) as r:
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    log.warning("yandex voice HTTP %s: %s", r.status, data)
+                    return None
+        return str(data.get("result", "")).strip() or None
+    except Exception as e:
+        log.warning("yandex voice error: %s", e)
+        return None
+
+async def groq_transcribe(audio: bytes):
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            form = aiohttp.FormData()
+            form.add_field("file", audio, filename="voice.ogg", content_type="audio/ogg")
+            form.add_field("model", GROQ_WHISPER_MODEL)
+            form.add_field("language", "ru")
+            form.add_field("prompt", "Русская диктовка расходов и доходов. Примеры: «кофе 5,50», «продукты 34», «зарплата 2000», «кэшбэк 50».")
+            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, data=form) as r:
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    log.warning("groq voice HTTP %s: %s", r.status, data)
+                    return None
+        return str(data.get("text", "")).strip() or None
+    except Exception as e:
+        log.warning("groq voice error: %s", e)
+        return None
+
+async def transcribe_voice(audio: bytes, yandex_allowed: bool = True):
+    """Yandex SpeechKit -> Groq Whisper; None, если распознать не удалось."""
+    if yandex_allowed and YANDEX_API_KEY and YANDEX_FOLDER_ID:
+        text = await yandex_transcribe(audio)
+        if text:
+            return text
+    if GROQ_API_KEY:
+        return await groq_transcribe(audio)
+    return None
 
 # ---------------------------------------------------------------- клавиатуры
 
@@ -798,7 +892,7 @@ class Form(StatesGroup):
 HELP = (
     "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
     "Доход — кнопкой «💰 Доход» или сообщением: «+2000 зарплата».\n"
-    "Голосовые тоже понимаю (если настроен GROQ_API_KEY).\n\n"
+    "Голосовые тоже понимаю (если настроен Yandex SpeechKit или Groq).\n\n"
     "Кнопки внизу экрана — главное меню.\n\n"
     "💳 /balance — текущий остаток и стартовый баланс\n"
     "🏦 /savings — накопления: валюты, пополнение, снятие, графики и Excel\n"
@@ -899,7 +993,7 @@ async def menu_balance(m: Message, state: FSMContext):
     await ensure_user(m.from_user.id, m.from_user.username)
     user = await get_user(m.from_user.id)
     if not user[1]:
-        await m.answer("Сначала выбери основную валюту:", reply_markup=currency_kb())
+        await m.answer("Сначала выбери валюту:", reply_markup=currency_kb())
         return
     if user[3] is None:
         await state.set_state(Form.initial_balance)
@@ -1144,7 +1238,7 @@ async def menu_income(m: Message, state: FSMContext):
                    "Можно ввести просто сумму — запишу как «Поступление». Плюс ставить не нужно.\n"
                    "Или отправь голосовое 🎙")
 
-@router.message(Form.quick_income)
+@router.message(Form.quick_income, F.text)
 async def on_quick_income(m: Message, state: FSMContext):
     await state.clear()
     text = m.text.strip()
@@ -1355,30 +1449,25 @@ async def on_text(m: Message):
 
 @router.message(F.voice)
 async def on_voice(m: Message, state: FSMContext):
-    if not GROQ_API_KEY:
-        await m.answer("Голосовые пока выключены: добавь GROQ_API_KEY в переменные Render, затем перезапусти сервис.")
+    yandex_ready = bool(YANDEX_API_KEY and YANDEX_FOLDER_ID)
+    if not yandex_ready and not GROQ_API_KEY:
+        await m.answer("Голосовые пока выключены: добавь YANDEX_API_KEY и YANDEX_FOLDER_ID "
+                       "в переменные Render. Как резерв можно указать GROQ_API_KEY.")
         return
-    await ensure_user(m.from_user.id, m.from_user.username)
-    file = await bot.get_file(m.voice.file_id)
-    buf = io.BytesIO()
-    await bot.download_file(file.file_path, buf)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
-            form = aiohttp.FormData()
-            form.add_field("file", buf.getvalue(), filename="voice.ogg", content_type="audio/ogg")
-            form.add_field("model", GROQ_WHISPER_MODEL)
-            form.add_field("language", "ru")
-            form.add_field("prompt", "Русская диктовка расходов и доходов. Примеры: «кофе 5,50», «продукты 34», «зарплата 2000», «кэшбэк 50».")
-            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, data=form) as r:
-                data = await r.json()
-                if r.status != 200:
-                    log.warning("groq voice HTTP %s: %s", r.status, data)
-                    await m.answer("Сервис распознавания отклонил запрос. Проверь GROQ_API_KEY и лимиты Groq.")
-                    return
-        text = data.get("text", "")
+        await ensure_user(m.from_user.id, m.from_user.username)
+        file = await bot.get_file(m.voice.file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+        audio = buf.getvalue()
+        yandex_allowed = (m.voice.duration or 0) <= 30 and len(audio) <= 1_000_000
+        if not yandex_allowed and not GROQ_API_KEY:
+            await m.answer("Yandex SpeechKit принимает голосовые до 30 секунд и 1 МБ. "
+                           "Запиши покороче или отправь трату текстом.")
+            return
+        text = await transcribe_voice(audio, yandex_allowed=yandex_allowed)
         if not text:
-            await m.answer("Не расслышал, попробуй ещё раз 🎙")
+            await m.answer("Не расслышал или сервис распознавания недоступен. Попробуй ещё раз 🎙")
             return
         await m.answer(f"🎙 Расшифровал: «{text}»")
         if await state.get_state() == Form.quick_income.state:
