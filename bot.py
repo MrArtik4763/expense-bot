@@ -37,6 +37,8 @@ log = logging.getLogger("expense_bot")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.getenv("DATABASE_PATH", "expenses.db")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")          # пусто = polling
 BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "")    # куда слать ежедневный бэкап базы
 PORT = int(os.getenv("PORT", "10000"))
@@ -200,7 +202,7 @@ def parse_operation(text: str, base_currency: str):
             "amount": amount, "currency": currency, "description": desc}
 
 async def categorize(user_id: int, description: str):
-    """(category_id, source): rules -> groq -> Прочее."""
+    """(category_id, source): правила -> Groq с созданием категории -> Прочее."""
     cats = await get_categories(user_id)
     low = description.lower()
     async with aiosqlite.connect(DB_PATH) as db:
@@ -211,28 +213,57 @@ async def categorize(user_id: int, description: str):
     for kw, cat_id in rules:
         if kw in low:
             return cat_id, "rules"
-    if GROQ_API_KEY:
-        cat_id = await groq_categorize(description, cats)
-        if cat_id:
-            return cat_id, "ai"
+
     fallback = next((c[0] for c in cats if c[1] == "Прочее"), cats[0][0])
+    if GROQ_API_KEY:
+        suggestion = await groq_categorize(description, cats)
+        if suggestion:
+            name = suggestion["category"]
+            existing = next((c for c in cats if c[1].casefold() == name.casefold()), None)
+            if existing:
+                return existing[0], "ai"
+            # Категории не подошли: создаём новую и сразу запоминаем слово.
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("INSERT INTO categories(user_id, name, emoji) VALUES(?,?,?)",
+                                       (user_id, name, suggestion["emoji"]))
+                cat_id = cur.lastrowid
+                keyword = re.sub(r"[^\w-]", "", low.split()[0], flags=re.UNICODE) if low.split() else ""
+                if len(keyword) >= 3:
+                    await db.execute("INSERT INTO rules(user_id, keyword, category_id) VALUES(?,?,?)",
+                                     (user_id, keyword, cat_id))
+                await db.commit()
+            log.info("User %s: created category %s", user_id, name)
+            return cat_id, "ai_new"
     return fallback, "fallback"
 
 async def groq_categorize(description: str, cats):
-    names = {c[1]: c[0] for c in cats}
-    prompt = (f"Определи категорию траты и напиши краткое понятное описание.\n"
-              f"Трата: «{description}»\nКатегории: {', '.join(names)}\n"
-              'Ответь строго JSON: {"category": "...", "description": "..."}')
+    names = [c[1] for c in cats]
+    prompt = (
+        "Ты распределяешь расходы личного финансового бота по категориям.\n"
+        f"Трата: «{description}»\nСуществующие категории: {', '.join(names)}\n"
+        "Сначала попробуй выбрать одну из существующих категорий. Если ни одна реально не подходит, "
+        "создай новую широкую понятную категорию из 1–3 слов. Не делай категорию из конкретного товара, "
+        "бренда или магазина: например, для учебников подойдёт «Образование», для ветеринара — «Питомцы».\n"
+        "Верни строго JSON: {\"category\": \"название\", \"emoji\": \"один подходящий эмодзи\"}."
+    )
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as s:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
             async with s.post("https://api.groq.com/openai/v1/chat/completions",
                               headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                              json={"model": "llama-3.1-8b-instant", "temperature": 0,
+                              json={"model": GROQ_MODEL, "temperature": 0,
+                                    "response_format": {"type": "json_object"},
                                     "messages": [{"role": "user", "content": prompt}]}) as r:
                 data = await r.json()
         content = data["choices"][0]["message"]["content"]
         obj = json.loads(re.search(r"\{.*\}", content, re.S).group(0))
-        return names.get(obj.get("category"))
+        name = re.sub(r"\s+", " ", str(obj.get("category", ""))).strip()
+        name = re.sub(r"[<>]", "", name).strip()
+        if not name or len(name) > 40:
+            return None
+        emoji = str(obj.get("emoji", "🏷")).strip()
+        if not emoji or len(emoji) > 8 or any(ch.isalnum() for ch in emoji):
+            emoji = "🏷"
+        return {"category": name, "emoji": emoji}
     except Exception as e:
         log.warning("groq categorize error: %s", e)
         return None
@@ -675,6 +706,7 @@ async def save_tx(user_id, op, source="text"):
     base = user[1]
     amount_base, rate = await convert(op["amount"], op["currency"], base)
     if op["type"] == "income":
+        cat_source = "income"
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute("SELECT id FROM categories WHERE user_id=? AND name=?", (user_id, "Доход"))
             row = await cur.fetchone()
@@ -686,7 +718,7 @@ async def save_tx(user_id, op, source="text"):
                 cat_id = row[0]
             await db.commit()
     else:
-        cat_id, _ = await categorize(user_id, op["description"])
+        cat_id, cat_source = await categorize(user_id, op["description"])
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""INSERT INTO transactions(user_id,type,amount,currency,amount_base,
                                   base_currency,category_id,description,created_at,source)
@@ -696,7 +728,7 @@ async def save_tx(user_id, op, source="text"):
                                 datetime.now(timezone.utc).isoformat(), source))
         tx_id = cur.lastrowid
         await db.commit()
-    return tx_id, cat_id, amount_base, rate
+    return tx_id, cat_id, amount_base, rate, cat_source
 
 async def check_budget(m: Message, user_id, cat_id):
     user = await get_user(user_id)
@@ -732,7 +764,7 @@ async def handle_operation(m: Message, text: str, source="text"):
     if not op:
         await m.answer("Не нашёл сумму 🤔 Напиши, например: «кофе 5,50» или «+2000 зарплата».")
         return
-    tx_id, cat_id, amount_base, rate = await save_tx(m.from_user.id, op, source)
+    tx_id, cat_id, amount_base, rate, cat_source = await save_tx(m.from_user.id, op, source)
     cats = await get_categories(m.from_user.id)
     cat = next((c for c in cats if c[0] == cat_id), (cat_id, "Прочее", "📦"))
     sym = CUR_SYMBOLS.get(op["currency"], op["currency"])
@@ -743,8 +775,11 @@ async def handle_operation(m: Message, text: str, source="text"):
     elif rate is None and op["currency"] != user[1]:
         line += " (курс недоступен, записал без конвертации)"
     icon = "💰 Доход" if op["type"] == "income" else "💸 Трата"
+    category_line = f"{cat[2]} {cat[1]}"
+    if cat_source == "ai_new":
+        category_line += " — создал автоматически ✨"
     balance = await get_balance(m.from_user.id)
-    await m.answer(f"{icon}: <b>{line}</b>\n{cat[2]} {cat[1]}\n📝 {op['description']}\n"
+    await m.answer(f"{icon}: <b>{line}</b>\n{category_line}\n📝 {op['description']}\n"
                    f"💳 Остаток: <b>{fmt(balance['current'])} {base_sym}</b>",
                    reply_markup=confirm_kb(tx_id))
     if op["type"] == "expense":
@@ -763,7 +798,8 @@ async def menu_income(m: Message, state: FSMContext):
     await m.answer("💰 <b>Что поступило?</b>\n\n"
                    "Напиши сумму и источник, например:\n"
                    "«2000 зарплата» · «50 кэшбэк» · «300 вернули долг»\n\n"
-                   "Можно ввести просто сумму — запишу как «Поступление». Плюс ставить не нужно.")
+                   "Можно ввести просто сумму — запишу как «Поступление». Плюс ставить не нужно.\n"
+                   "Или отправь голосовое 🎙")
 
 @router.message(Form.quick_income)
 async def on_quick_income(m: Message, state: FSMContext):
@@ -975,9 +1011,9 @@ async def on_text(m: Message):
     await handle_operation(m, m.text)
 
 @router.message(F.voice)
-async def on_voice(m: Message):
+async def on_voice(m: Message, state: FSMContext):
     if not GROQ_API_KEY:
-        await m.answer("Голосовые пока выключены: нужен бесплатный GROQ_API_KEY (см. README).")
+        await m.answer("Голосовые пока выключены: добавь GROQ_API_KEY в переменные Render, затем перезапусти сервис.")
         return
     await ensure_user(m.from_user.id, m.from_user.username)
     file = await bot.get_file(m.voice.file_id)
@@ -987,16 +1023,24 @@ async def on_voice(m: Message):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
             form = aiohttp.FormData()
             form.add_field("file", buf.getvalue(), filename="voice.ogg", content_type="audio/ogg")
-            form.add_field("model", "whisper-large-v3")
+            form.add_field("model", GROQ_WHISPER_MODEL)
             form.add_field("language", "ru")
+            form.add_field("prompt", "Русская диктовка расходов и доходов. Примеры: «кофе 5,50», «продукты 34», «зарплата 2000», «кэшбэк 50».")
             async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
                               headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, data=form) as r:
                 data = await r.json()
+                if r.status != 200:
+                    log.warning("groq voice HTTP %s: %s", r.status, data)
+                    await m.answer("Сервис распознавания отклонил запрос. Проверь GROQ_API_KEY и лимиты Groq.")
+                    return
         text = data.get("text", "")
         if not text:
             await m.answer("Не расслышал, попробуй ещё раз 🎙")
             return
         await m.answer(f"🎙 Расшифровал: «{text}»")
+        if await state.get_state() == Form.quick_income.state:
+            await state.clear()
+            text = "+" + text.lstrip("+")
         await handle_operation(m, text, source="voice")
     except Exception as e:
         log.warning("voice error: %s", e)
