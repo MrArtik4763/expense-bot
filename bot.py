@@ -1,0 +1,949 @@
+"""
+Телеграм-бот учёта расходов и доходов.
+Запуск: BOT_TOKEN=... python bot.py  (polling, локально)
+На Render: задать BOT_TOKEN и WEBHOOK_URL=https://<сервис>.onrender.com/webhook
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import aiohttp
+import aiosqlite
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("expense_bot")
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+DB_PATH = os.getenv("DATABASE_PATH", "expenses.db")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")          # пусто = polling
+BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "")    # куда слать ежедневный бэкап базы
+PORT = int(os.getenv("PORT", "10000"))
+DEFAULT_TZ = os.getenv("DEFAULT_TZ", "Europe/Minsk")
+
+CURRENCIES = ["BYN", "RUB", "USD", "EUR", "PLN", "UAH"]
+CUR_SYMBOLS = {"BYN": "Br", "RUB": "₽", "USD": "$", "EUR": "€", "PLN": "zł", "UAH": "₴"}
+
+DEFAULT_CATEGORIES = {
+    "Еда и продукты": ("🛒", ["продукт", "магазин", "евроопт", "гиппо", "корона", "соседи",
+                              "молоко", "хлеб", "овощи", "фрукты", "мясо", "супермаркет", "алми", "виталюр"]),
+    "Еда вне дома": ("☕", ["кофе", "кафе", "ресторан", "обед", "ужин", "бургер", "пицца",
+                           "мак", "kfc", "доставка еды", "суши", "шаурма", "столовая", "бар"]),
+    "Транспорт": ("🚗", ["такси", "бензин", "заправк", "топливо", "автобус", "метро", "поезд",
+                         "парковк", "штраф", "uber", "яндекс go", "мойка", "автозапчаст", "шины"]),
+    "Жильё и коммуналка": ("🏠", ["аренда", "квартир", "коммуналк", "электричеств", "отоплен", "жкх", "ипотек"]),
+    "Связь и подписки": ("📱", ["телефон", "связь", "интернет", "подписк", "netflix", "spotify",
+                               "youtube", "музыка", "icloud", "a1", "мтс", "life"]),
+    "Здоровье": ("💊", ["аптек", "лекарств", "врач", "стоматолог", "анализ", "таблетки", "витамины"]),
+    "Одежда и обувь": ("👕", ["одежд", "обувь", "кроссовки", "куртка", "джинсы", "футболка", "zara", "wildberries", "ozon"]),
+    "Развлечения": ("🎬", ["кино", "игр", "steam", "концерт", "боулинг", "квест", "театр", "подписка на игры"]),
+    "Подарки": ("🎁", ["подарок", "цветы", "букет"]),
+    "Прочее": ("📦", []),
+}
+INCOME_CATEGORY = ("Доход", "💰")
+INCOME_WORDS = ["зарплата", "аванс", "доход", "кэшбэк", "кешбэк", "вернули", "премия", "подработка"]
+
+# ---------------------------------------------------------------- база данных
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            user_id INTEGER PRIMARY KEY, username TEXT, base_currency TEXT,
+            tz TEXT DEFAULT 'Europe/Minsk', created_at TEXT);
+        CREATE TABLE IF NOT EXISTS categories(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, emoji TEXT);
+        CREATE TABLE IF NOT EXISTS rules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, keyword TEXT, category_id INTEGER);
+        CREATE TABLE IF NOT EXISTS transactions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, type TEXT,
+            amount REAL, currency TEXT, amount_base REAL, base_currency TEXT,
+            category_id INTEGER, description TEXT, created_at TEXT, source TEXT DEFAULT 'text');
+        CREATE TABLE IF NOT EXISTS budgets(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, category_id INTEGER, limit_amount REAL);
+        CREATE TABLE IF NOT EXISTS recurring(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, currency TEXT,
+            description TEXT, category_id INTEGER, day INTEGER, last_posted TEXT);
+        """)
+        await db.commit()
+
+async def get_user(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id, base_currency, tz FROM users WHERE user_id=?", (user_id,))
+        return await cur.fetchone()
+
+async def ensure_user(user_id: int, username: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM users WHERE user_id=?", (user_id,))
+        if not await cur.fetchone():
+            await db.execute("INSERT INTO users(user_id, username, base_currency, tz, created_at) VALUES(?,?,?,?,?)",
+                             (user_id, username or "", None, DEFAULT_TZ, datetime.now(timezone.utc).isoformat()))
+            for name, (emoji, keywords) in DEFAULT_CATEGORIES.items():
+                cur = await db.execute("INSERT INTO categories(user_id, name, emoji) VALUES(?,?,?)",
+                                       (user_id, name, emoji))
+                cat_id = cur.lastrowid
+                for kw in keywords:
+                    await db.execute("INSERT INTO rules(user_id, keyword, category_id) VALUES(?,?,?)",
+                                     (user_id, kw, cat_id))
+            await db.commit()
+
+async def get_categories(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, name, emoji FROM categories WHERE user_id=? ORDER BY id", (user_id,))
+        return await cur.fetchall()
+
+async def set_currency(user_id: int, currency: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET base_currency=? WHERE user_id=?", (currency, user_id))
+        await db.commit()
+
+# ---------------------------------------------------------------- курсы валют
+
+_rates_cache = {}  # base -> (timestamp, {currency: rate})
+
+async def get_rates(base: str):
+    ts, rates = _rates_cache.get(base, (0, None))
+    if rates and datetime.now().timestamp() - ts < 6 * 3600:
+        return rates
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+            async with s.get(f"https://open.er-api.com/v6/latest/{base}") as r:
+                data = await r.json()
+                rates = data.get("rates")
+                if rates:
+                    _rates_cache[base] = (datetime.now().timestamp(), rates)
+                    return rates
+    except Exception as e:
+        log.warning("rates error: %s", e)
+    return rates or {}
+
+async def convert(amount: float, currency: str, base: str):
+    """Возвращает (сумма_в_базе, курс_или_None)."""
+    if currency == base:
+        return amount, 1.0
+    rates = await get_rates(currency)
+    if base in rates and rates.get(currency):
+        rate = rates[base] / rates[currency]
+        return round(amount * rate, 2), rate
+    return amount, None  # нет сети — сохраняем как есть
+
+# ---------------------------------------------------------------- парсер текста
+
+AMOUNT_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
+CURRENCY_HINTS = [
+    ("USD", ["$", "usd", "доллар", "долл", "бакс"]),
+    ("EUR", ["€", "eur", "евро"]),
+    ("RUB", ["₽", "рос", "rub", "рф"]),
+    ("PLN", ["pln", "злот"]),
+    ("UAH", ["₴", "uah", "гривн"]),
+    ("BYN", ["byn", "бел"]),
+]
+
+def parse_operation(text: str, base_currency: str):
+    """Возвращает dict(type, amount, currency, description) или None."""
+    raw = text.strip()
+    low = raw.lower()
+    m = AMOUNT_RE.search(low)
+    if not m:
+        return None
+    amount = float(m.group(0).replace(",", "."))
+    if amount <= 0:
+        return None
+
+    currency = base_currency
+    for cur, hints in CURRENCY_HINTS:
+        if any(h in low for h in hints):
+            currency = cur
+            break
+
+    is_income = raw.startswith("+") or any(w in low for w in INCOME_WORDS)
+
+    desc = (low[:m.start()] + " " + low[m.end():])
+    desc = re.sub(r"[$€₽₴+]", " ", desc)
+    for _, hints in CURRENCY_HINTS:
+        for h in hints:
+            if len(h) > 1:
+                desc = re.sub(rf"\b{re.escape(h)}\w*", " ", desc)
+    desc = re.sub(r"\b(руб\w*|рублей|рубля|бр)\b", " ", desc)
+    desc = re.sub(r"\s+", " ", desc).strip(" -–—")
+    desc = desc.capitalize() if desc else "Без описания"
+    return {"type": "income" if is_income else "expense",
+            "amount": amount, "currency": currency, "description": desc}
+
+async def categorize(user_id: int, description: str):
+    """(category_id, source): rules -> groq -> Прочее."""
+    cats = await get_categories(user_id)
+    low = description.lower()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT r.keyword, r.category_id FROM rules r
+                                  JOIN categories c ON c.id=r.category_id
+                                  WHERE r.user_id=? ORDER BY r.id DESC""", (user_id,))
+        rules = await cur.fetchall()
+    for kw, cat_id in rules:
+        if kw in low:
+            return cat_id, "rules"
+    if GROQ_API_KEY:
+        cat_id = await groq_categorize(description, cats)
+        if cat_id:
+            return cat_id, "ai"
+    fallback = next((c[0] for c in cats if c[1] == "Прочее"), cats[0][0])
+    return fallback, "fallback"
+
+async def groq_categorize(description: str, cats):
+    names = {c[1]: c[0] for c in cats}
+    prompt = (f"Определи категорию траты и напиши краткое понятное описание.\n"
+              f"Трата: «{description}»\nКатегории: {', '.join(names)}\n"
+              'Ответь строго JSON: {"category": "...", "description": "..."}')
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as s:
+            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                              json={"model": "llama-3.1-8b-instant", "temperature": 0,
+                                    "messages": [{"role": "user", "content": prompt}]}) as r:
+                data = await r.json()
+        content = data["choices"][0]["message"]["content"]
+        obj = json.loads(re.search(r"\{.*\}", content, re.S).group(0))
+        return names.get(obj.get("category"))
+    except Exception as e:
+        log.warning("groq categorize error: %s", e)
+        return None
+
+# ---------------------------------------------------------------- клавиатуры
+
+def currency_kb():
+    b = InlineKeyboardBuilder()
+    for c in CURRENCIES:
+        b.button(text=f"{c} {CUR_SYMBOLS[c]}", callback_data=f"cur:{c}")
+    b.adjust(3)
+    return b.as_markup()
+
+def period_kb(prefix: str):
+    b = InlineKeyboardBuilder()
+    for text, code in [("Сегодня", "today"), ("Неделя", "week"), ("Этот месяц", "month"),
+                       ("Прошлый месяц", "prevmonth"), ("Год", "year"), ("Всё время", "all")]:
+        b.button(text=text, callback_data=f"{prefix}:{code}")
+    b.adjust(3)
+    return b.as_markup()
+
+def categories_kb(prefix: str, cats, extra=None):
+    b = InlineKeyboardBuilder()
+    for cat_id, name, emoji in cats:
+        b.button(text=f"{emoji} {name}", callback_data=f"{prefix}:{cat_id}")
+    if extra:
+        for text, data in extra:
+            b.button(text=text, callback_data=data)
+    b.adjust(2)
+    return b.as_markup()
+
+def confirm_kb(tx_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Верно", callback_data=f"txok:{tx_id}"),
+        InlineKeyboardButton(text="🔁 Категория", callback_data=f"txcat:{tx_id}"),
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"txdel:{tx_id}")]])
+
+RU_MONTHS = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
+             "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+
+def period_range(code: str, tz: ZoneInfo):
+    """(start_utc, end_utc, days, title) в UTC ISO."""
+    now = datetime.now(tz)
+    start_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if code == "today":
+        start, end, title = start_day, start_day + timedelta(days=1), "сегодня"
+    elif code == "week":
+        start, end, title = start_day - timedelta(days=now.weekday()), start_day + timedelta(days=1), "эту неделю"
+    elif code == "month":
+        start = start_day.replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+        title = f"{RU_MONTHS[now.month]} {now.year}"
+    elif code == "prevmonth":
+        end = start_day.replace(day=1)
+        start = (end - timedelta(days=1)).replace(day=1)
+        title = f"{RU_MONTHS[(end - timedelta(days=1)).month]} {(end - timedelta(days=1)).year}"
+    elif code == "year":
+        start, end, title = start_day.replace(month=1, day=1), start_day + timedelta(days=1), f"{now.year} год"
+    else:
+        start, end, title = datetime(2000, 1, 1, tzinfo=tz), start_day + timedelta(days=1), "всё время"
+    days = max(1, (min(end, start_day + timedelta(days=1)) - start).days)
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat(), days, title
+
+# ---------------------------------------------------------------- статистика (данные)
+
+async def fetch_tx(user_id, start, end, tx_type="expense"):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT t.id, t.amount, t.currency, t.amount_base, t.base_currency,
+                                         t.description, t.created_at, c.name, c.emoji, t.source, t.type
+                                  FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
+                                  WHERE t.user_id=? AND t.type=? AND t.created_at>=? AND t.created_at<?
+                                  ORDER BY t.created_at DESC""", (user_id, tx_type, start, end))
+        return await cur.fetchall()
+
+def by_category(rows):
+    agg = {}
+    for r in rows:
+        key = (r[7] or "Прочее", r[8] or "📦")
+        agg[key] = agg.get(key, 0) + r[3]
+    return sorted(agg.items(), key=lambda kv: kv[1], reverse=True)
+
+def fmt(n):
+    return f"{n:,.2f}".replace(",", " ").replace(".00", "")
+
+async def stats_text(user_id, code):
+    user = await get_user(user_id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    start, end, days, title = period_range(code, tz)
+    base = user[1]
+    sym = CUR_SYMBOLS.get(base, base)
+    rows = await fetch_tx(user_id, start, end)
+    incomes = await fetch_tx(user_id, start, end, "income")
+    total = sum(r[3] for r in rows)
+    inc_total = sum(r[3] for r in incomes)
+    lines = [f"📊 <b>Статистика за {title}</b>", ""]
+    if not rows and not incomes:
+        return "Пока нет операций за этот период.", None, rows
+    lines.append(f"💸 Расходы: <b>{fmt(total)} {sym}</b>")
+    if incomes:
+        lines.append(f"💰 Доходы: <b>{fmt(inc_total)} {sym}</b>")
+        lines.append(f"⚖️ Баланс: <b>{fmt(inc_total - total)} {sym}</b>")
+    if rows:
+        lines.append(f"📅 В среднем в день: {fmt(total / days)} {sym}")
+        lines.append("")
+        for (name, emoji), s in by_category(rows):
+            lines.append(f"{emoji} {name}: {fmt(s)} {sym} ({s / total * 100:.0f}%)")
+        lines.append("")
+        lines.append("🔝 Крупные траты:")
+        for r in sorted(rows, key=lambda r: r[3], reverse=True)[:5]:
+            d = datetime.fromisoformat(r[6]).astimezone(tz).strftime("%d.%m")
+            lines.append(f"• {d} — {r[5]}: {fmt(r[3])} {sym}")
+    # сравнение с прошлым периодом
+    if code in ("month", "week"):
+        prev = "prevmonth" if code == "month" else None
+        if prev:
+            ps, pe, _, _ = period_range(prev, tz)
+        else:
+            ps = (datetime.fromisoformat(start) - timedelta(days=7)).isoformat()
+            pe = start
+        prev_total = sum(r[3] for r in await fetch_tx(user_id, ps, pe))
+        if prev_total > 0:
+            diff = (total - prev_total) / prev_total * 100
+            arrow = "📈" if diff > 0 else "📉"
+            lines.append("")
+            lines.append(f"{arrow} К прошлому периоду: {diff:+.0f}%")
+    return "\n".join(lines), rows, rows
+
+def pie_chart(rows, title):
+    data = by_category(rows)
+    if not data:
+        return None
+    top, rest = data[:8], data[8:]
+    labels = [n for (n, e), _ in top]
+    values = [v for _, v in top]
+    if rest:
+        labels.append("Остальное")
+        values.append(sum(v for _, v in rest))
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.pie(values, labels=labels, autopct="%1.0f%%", startangle=140,
+           textprops={"fontsize": 11})
+    ax.set_title(f"Расходы по категориям — {title}", fontsize=14)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", dpi=130)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+def daily_chart(rows, tz):
+    if not rows:
+        return None
+    per_day = {}
+    for r in rows:
+        d = datetime.fromisoformat(r[6]).astimezone(tz).strftime("%d.%m")
+        per_day[d] = per_day.get(d, 0) + r[3]
+    days = sorted(per_day, key=lambda d: datetime.strptime(d, "%d.%m"))
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.bar(days, [per_day[d] for d in days], color="#4C9AFF")
+    ax.set_title("Расходы по дням")
+    ax.tick_params(axis="x", rotation=60, labelsize=8)
+    ax.grid(axis="y", alpha=0.3)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", dpi=130)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+# ---------------------------------------------------------------- Excel
+
+async def build_excel(user_id, start, end, title):
+    user = await get_user(user_id)
+    base = user[1]
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    expenses = await fetch_tx(user_id, start, end)
+    incomes = await fetch_tx(user_id, start, end, "income")
+    wb = Workbook()
+    head_fill = PatternFill("solid", fgColor="DDEBF7")
+
+    ws = wb.active
+    ws.title = "Операции"
+    ws.append(["Дата", "Время", "Тип", "Описание", "Категория", "Сумма", "Валюта",
+               f"Сумма в {base}", "Источник"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.fill = head_fill
+    for r in incomes + expenses:
+        dt = datetime.fromisoformat(r[6]).astimezone(tz)
+        ws.append([dt.strftime("%d.%m.%Y"), dt.strftime("%H:%M"),
+                   "Доход" if r[10] == "income" else "Расход", r[5], r[7] or "Прочее",
+                   r[1], r[2], r[3], {"voice": "Голос", "recurring": "Авто"}.get(r[9], "Текст")])
+    for col, w in zip("ABCDEFGHI", [12, 8, 8, 40, 22, 10, 8, 14, 10]):
+        ws.column_dimensions[col].width = w
+
+    ws2 = wb.create_sheet("Сводка по категориям")
+    ws2.append(["Категория", "Сумма", "% от расходов"])
+    for c in ws2[1]:
+        c.font = Font(bold=True)
+        c.fill = head_fill
+    total = sum(r[3] for r in expenses)
+    for (name, emoji), s in by_category(expenses):
+        ws2.append([f"{emoji} {name}", round(s, 2), round(s / total * 100, 1) if total else 0])
+    ws2.append(["ИТОГО расходы", round(total, 2), 100 if total else 0])
+    ws2.append(["ИТОГО доходы", round(sum(r[3] for r in incomes), 2), ""])
+    ws2.column_dimensions["A"].width = 28
+    ws2.column_dimensions["B"].width = 14
+    ws2.column_dimensions["C"].width = 14
+
+    ws3 = wb.create_sheet("По месяцам")
+    ws3.append(["Месяц", "Расходы", "Доходы", "Баланс"])
+    for c in ws3[1]:
+        c.font = Font(bold=True)
+        c.fill = head_fill
+    monthly = {}
+    for r in expenses + incomes:
+        key = datetime.fromisoformat(r[6]).astimezone(tz).strftime("%Y-%m")
+        slot = monthly.setdefault(key, [0.0, 0.0])
+        slot[0 if r[10] == "expense" else 1] += r[3]
+    for key in sorted(monthly):
+        e, i = monthly[key]
+        ws3.append([key, round(e, 2), round(i, 2), round(i - e, 2)])
+    for col in "ABCD":
+        ws3.column_dimensions[col].width = 14
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.read(), f"expenses_{title}.xlsx".replace(" ", "_")
+
+# ---------------------------------------------------------------- хендлеры
+
+router = Router()
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
+
+class Form(StatesGroup):
+    edit_amount = State()
+    budget_amount = State()
+    add_category = State()
+
+HELP = (
+    "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
+    "Доход — с плюсом или словом: «+2000 зарплата».\n"
+    "Голосовые тоже понимаю (если настроен GROQ_API_KEY).\n\n"
+    "📊 /stats — статистика и диаграммы\n"
+    "📑 /excel — выгрузка в Excel\n"
+    "🕓 /last — последние операции (изменить/удалить)\n"
+    "🗂 /categories — категории\n"
+    "🎯 /budget — лимиты на месяц\n"
+    "🔁 /recurring — регулярные траты\n"
+    "💱 /currency — сменить валюту\n"
+    "❓ /help — эта справка")
+
+@router.message(CommandStart())
+async def cmd_start(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    user = await get_user(m.from_user.id)
+    if not user[1]:
+        await m.answer("Привет! Я буду вести твои расходы 💸\n\nСначала выбери основную валюту — "
+                       "я её запомню, сменить можно в любой момент командой /currency.",
+                       reply_markup=currency_kb())
+    else:
+        await m.answer(f"С возвращением! Валюта: <b>{user[1]}</b>.\n\n{HELP}")
+
+@router.message(Command("help"))
+async def cmd_help(m: Message):
+    await m.answer(HELP)
+
+@router.message(Command("currency"))
+async def cmd_currency(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    await m.answer("Выбери основную валюту:", reply_markup=currency_kb())
+
+@router.callback_query(F.data.startswith("cur:"))
+async def cb_currency(cq: CallbackQuery):
+    cur = cq.data.split(":")[1]
+    await set_currency(cq.from_user.id, cur)
+    await cq.message.edit_text(f"Готово! Основная валюта: <b>{cur} {CUR_SYMBOLS[cur]}</b> ✅\n\n{HELP}")
+    await cq.answer()
+
+# ---------------- добавление операции
+
+async def save_tx(user_id, op, source="text"):
+    user = await get_user(user_id)
+    base = user[1]
+    amount_base, rate = await convert(op["amount"], op["currency"], base)
+    if op["type"] == "income":
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT id FROM categories WHERE user_id=? AND name=?", (user_id, "Доход"))
+            row = await cur.fetchone()
+            if not row:
+                cur = await db.execute("INSERT INTO categories(user_id, name, emoji) VALUES(?,?,?)",
+                                       (user_id, *INCOME_CATEGORY))
+                cat_id = cur.lastrowid
+            else:
+                cat_id = row[0]
+            await db.commit()
+    else:
+        cat_id, _ = await categorize(user_id, op["description"])
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""INSERT INTO transactions(user_id,type,amount,currency,amount_base,
+                                  base_currency,category_id,description,created_at,source)
+                                  VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                               (user_id, op["type"], op["amount"], op["currency"], amount_base,
+                                base, cat_id, op["description"],
+                                datetime.now(timezone.utc).isoformat(), source))
+        tx_id = cur.lastrowid
+        await db.commit()
+    return tx_id, cat_id, amount_base, rate
+
+async def check_budget(m: Message, user_id, cat_id):
+    user = await get_user(user_id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    start, end, _, _ = period_range("month", tz)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT category_id, limit_amount FROM budgets WHERE user_id=?", (user_id,))
+        budgets = await cur.fetchall()
+        cur = await db.execute("SELECT name, emoji FROM categories WHERE id=?", (cat_id,))
+        cat = await cur.fetchone()
+    spent_all = sum(r[3] for r in await fetch_tx(user_id, start, end))
+    spent_cat = sum(r[3] for r in await fetch_tx(user_id, start, end) if r[7] == (cat[0] if cat else ""))
+    sym = CUR_SYMBOLS.get(user[1], user[1])
+    for budget_cat, limit in budgets:
+        spent = spent_all if budget_cat is None else spent_cat
+        if budget_cat is not None and budget_cat != cat_id:
+            continue
+        ratio = spent / limit if limit else 0
+        name = "общий бюджет" if budget_cat is None else f"«{cat[0]}»"
+        if ratio >= 1:
+            await m.answer(f"🚨 Лимит на {name} превышен: {fmt(spent)} из {fmt(limit)} {sym} за месяц!")
+        elif ratio >= 0.8:
+            await m.answer(f"⚠️ Израсходовано {ratio * 100:.0f}% лимита на {name}: "
+                           f"{fmt(spent)} из {fmt(limit)} {sym}.")
+
+async def handle_operation(m: Message, text: str, source="text"):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    user = await get_user(m.from_user.id)
+    if not user[1]:
+        await m.answer("Сначала выбери валюту:", reply_markup=currency_kb())
+        return
+    op = parse_operation(text, user[1])
+    if not op:
+        await m.answer("Не нашёл сумму 🤔 Напиши, например: «кофе 5,50» или «+2000 зарплата».")
+        return
+    tx_id, cat_id, amount_base, rate = await save_tx(m.from_user.id, op, source)
+    cats = await get_categories(m.from_user.id)
+    cat = next((c for c in cats if c[0] == cat_id), (cat_id, "Прочее", "📦"))
+    sym = CUR_SYMBOLS.get(op["currency"], op["currency"])
+    base_sym = CUR_SYMBOLS.get(user[1], user[1])
+    line = f"{fmt(op['amount'])} {sym}"
+    if rate and rate != 1.0:
+        line += f" ≈ {fmt(amount_base)} {base_sym}"
+    elif rate is None and op["currency"] != user[1]:
+        line += " (курс недоступен, записал без конвертации)"
+    icon = "💰 Доход" if op["type"] == "income" else "💸 Трата"
+    await m.answer(f"{icon}: <b>{line}</b>\n{cat[2]} {cat[1]}\n📝 {op['description']}",
+                   reply_markup=confirm_kb(tx_id))
+    if op["type"] == "expense":
+        await check_budget(m, m.from_user.id, cat_id)
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_text(m: Message):
+    await handle_operation(m, m.text)
+
+@router.message(F.voice)
+async def on_voice(m: Message):
+    if not GROQ_API_KEY:
+        await m.answer("Голосовые пока выключены: нужен бесплатный GROQ_API_KEY (см. README).")
+        return
+    await ensure_user(m.from_user.id, m.from_user.username)
+    file = await bot.get_file(m.voice.file_id)
+    buf = io.BytesIO()
+    await bot.download_file(file.file_path, buf)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            form = aiohttp.FormData()
+            form.add_field("file", buf.getvalue(), filename="voice.ogg", content_type="audio/ogg")
+            form.add_field("model", "whisper-large-v3")
+            form.add_field("language", "ru")
+            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, data=form) as r:
+                data = await r.json()
+        text = data.get("text", "")
+        if not text:
+            await m.answer("Не расслышал, попробуй ещё раз 🎙")
+            return
+        await m.answer(f"🎙 Расшифровал: «{text}»")
+        await handle_operation(m, text, source="voice")
+    except Exception as e:
+        log.warning("voice error: %s", e)
+        await m.answer("Не получилось распознать голосовое, напиши текстом.")
+
+# ---------------- подтверждение / правка операции
+
+@router.callback_query(F.data.startswith("txok:"))
+async def cb_txok(cq: CallbackQuery):
+    await cq.message.edit_reply_markup(reply_markup=None)
+    await cq.answer("Записано ✅")
+
+@router.callback_query(F.data.startswith("txdel:"))
+async def cb_txdel(cq: CallbackQuery):
+    tx_id = int(cq.data.split(":")[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM transactions WHERE id=? AND user_id=?", (tx_id, cq.from_user.id))
+        await db.commit()
+    await cq.message.edit_text("🗑 Операция удалена.")
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("txcat:"))
+async def cb_txcat(cq: CallbackQuery):
+    tx_id = cq.data.split(":")[1]
+    cats = await get_categories(cq.from_user.id)
+    await cq.message.edit_reply_markup(reply_markup=categories_kb(f"setcat:{tx_id}", cats))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("setcat:"))
+async def cb_setcat(cq: CallbackQuery):
+    _, tx_id, cat_id = cq.data.split(":")
+    tx_id, cat_id = int(tx_id), int(cat_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT description FROM transactions WHERE id=? AND user_id=?",
+                               (tx_id, cq.from_user.id))
+        row = await cur.fetchone()
+        await db.execute("UPDATE transactions SET category_id=? WHERE id=?", (cat_id, tx_id))
+        if row:  # запоминаем правило на будущее
+            keyword = row[0].lower().split()[0]
+            if len(keyword) >= 3:
+                await db.execute("INSERT INTO rules(user_id, keyword, category_id) VALUES(?,?,?)",
+                                 (cq.from_user.id, keyword, cat_id))
+        cur = await db.execute("SELECT name, emoji FROM categories WHERE id=?", (cat_id,))
+        cat = await cur.fetchone()
+        await db.commit()
+    await cq.message.edit_text(f"✅ Категория изменена: {cat[1]} {cat[0]}\nЗапомнил на будущее.")
+    await cq.answer()
+
+@router.message(Command("last"))
+async def cmd_last(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    user = await get_user(m.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.created_at,c.name,c.emoji,t.type
+                                  FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
+                                  WHERE t.user_id=? ORDER BY t.id DESC LIMIT 10""", (m.from_user.id,))
+        rows = await cur.fetchall()
+    if not rows:
+        await m.answer("Операций пока нет.")
+        return
+    for r in rows:
+        d = datetime.fromisoformat(r[4]).strftime("%d.%m %H:%M")
+        sym = CUR_SYMBOLS.get(r[2], r[2])
+        icon = "💰" if r[7] == "income" else "💸"
+        b = InlineKeyboardBuilder()
+        b.button(text="✏️ Сумма", callback_data=f"editsum:{r[0]}")
+        b.button(text="🔁 Категория", callback_data=f"txcat:{r[0]}")
+        b.button(text="🗑", callback_data=f"txdel:{r[0]}")
+        b.adjust(3)
+        await m.answer(f"{icon} {d} — {r[3]}\n{r[6] or ''} {r[5] or ''}: <b>{fmt(r[1])} {sym}</b>",
+                       reply_markup=b.as_markup())
+
+@router.callback_query(F.data.startswith("editsum:"))
+async def cb_editsum(cq: CallbackQuery, state: FSMContext):
+    await state.update_data(edit_tx=int(cq.data.split(":")[1]))
+    await state.set_state(Form.edit_amount)
+    await cq.message.answer("Введи новую сумму:")
+    await cq.answer()
+
+@router.message(Form.edit_amount)
+async def on_edit_amount(m: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    try:
+        amount = float(m.text.replace(",", "."))
+    except ValueError:
+        await m.answer("Это не число, попробуй ещё раз через /last.")
+        return
+    user = await get_user(m.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT currency FROM transactions WHERE id=?", (data["edit_tx"],))
+        row = await cur.fetchone()
+        await db.commit()
+    amount_base, _ = await convert(amount, row[0], user[1])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE transactions SET amount=?, amount_base=? WHERE id=? AND user_id=?",
+                         (amount, amount_base, data["edit_tx"], m.from_user.id))
+        await db.commit()
+    await m.answer(f"✅ Сумма обновлена: {fmt(amount)}")
+
+# ---------------- статистика и Excel
+
+@router.message(Command("stats"))
+async def cmd_stats(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    await m.answer("За какой период показать статистику?", reply_markup=period_kb("stats"))
+
+@router.callback_query(F.data.startswith("stats:"))
+async def cb_stats(cq: CallbackQuery):
+    code = cq.data.split(":")[1]
+    user = await get_user(cq.from_user.id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    text, rows, _ = await stats_text(cq.from_user.id, code)
+    await cq.message.answer(text)
+    if rows:
+        _, _, _, title = period_range(code, tz)
+        pie = pie_chart(rows, title)
+        if pie:
+            await cq.message.answer_photo(BufferedInputFile(pie, "pie.png"))
+        daily = daily_chart(rows, tz)
+        if daily:
+            await cq.message.answer_photo(BufferedInputFile(daily, "daily.png"))
+    await cq.answer()
+
+@router.message(Command("excel"))
+async def cmd_excel(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    await m.answer("За какой период выгрузить Excel?", reply_markup=period_kb("excel"))
+
+@router.callback_query(F.data.startswith("excel:"))
+async def cb_excel(cq: CallbackQuery):
+    code = cq.data.split(":")[1]
+    user = await get_user(cq.from_user.id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    start, end, _, title = period_range(code, tz)
+    await cq.answer("Готовлю файл…")
+    data, filename = await build_excel(cq.from_user.id, start, end, title)
+    await cq.message.answer_document(BufferedInputFile(data, filename),
+                                     caption=f"📑 Выгрузка: {title}. Листы: Операции, Сводка по категориям, По месяцам.")
+
+# ---------------- категории
+
+@router.message(Command("categories"))
+async def cmd_categories(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    cats = await get_categories(m.from_user.id)
+    text = "🗂 <b>Твои категории:</b>\n" + "\n".join(f"{e} {n}" for _, n, e in cats)
+    b = InlineKeyboardBuilder()
+    b.button(text="➕ Добавить категорию", callback_data="addcat")
+    await m.answer(text, reply_markup=b.as_markup())
+
+@router.callback_query(F.data == "addcat")
+async def cb_addcat(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.add_category)
+    await cq.message.answer("Напиши название новой категории (можно с эмодзи):")
+    await cq.answer()
+
+@router.message(Form.add_category)
+async def on_add_category(m: Message, state: FSMContext):
+    await state.clear()
+    parts = m.text.strip().split(maxsplit=1)
+    if len(parts) == 2 and not parts[0].isalnum():
+        emoji, name = parts[0], parts[1]
+    else:
+        emoji, name = "🏷", m.text.strip()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT INTO categories(user_id, name, emoji) VALUES(?,?,?)",
+                         (m.from_user.id, name, emoji))
+        await db.commit()
+    await m.answer(f"✅ Добавлена категория {emoji} {name}")
+
+# ---------------- бюджеты
+
+@router.message(Command("budget"))
+async def cmd_budget(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    cats = await get_categories(m.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT b.id, b.limit_amount, c.name FROM budgets b
+                                  LEFT JOIN categories c ON c.id=b.category_id
+                                  WHERE b.user_id=?""", (m.from_user.id,))
+        rows = await cur.fetchall()
+    text = "🎯 <b>Лимиты на месяц</b>\n"
+    text += ("\n".join(f"• {n or 'Общий бюджет'}: {fmt(l)}" for _, l, n in rows)
+             if rows else "Лимитов пока нет.")
+    await m.answer(text + "\n\nВыбери категорию для лимита:",
+                   reply_markup=categories_kb("budcat", cats, [("💵 Общий бюджет", "budcat:0")]))
+
+@router.callback_query(F.data.startswith("budcat:"))
+async def cb_budcat(cq: CallbackQuery, state: FSMContext):
+    cat_id = int(cq.data.split(":")[1])
+    await state.update_data(budget_cat=cat_id)
+    await state.set_state(Form.budget_amount)
+    await cq.message.answer("Введи лимит на месяц (числом, в твоей валюте). 0 — убрать лимит:")
+    await cq.answer()
+
+@router.message(Form.budget_amount)
+async def on_budget_amount(m: Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    try:
+        limit = float(m.text.replace(",", "."))
+    except ValueError:
+        await m.answer("Это не число, попробуй через /budget.")
+        return
+    cat_id = data["budget_cat"] or None
+    async with aiosqlite.connect(DB_PATH) as db:
+        if cat_id is None:
+            await db.execute("DELETE FROM budgets WHERE user_id=? AND category_id IS NULL", (m.from_user.id,))
+        else:
+            await db.execute("DELETE FROM budgets WHERE user_id=? AND category_id=?", (m.from_user.id, cat_id))
+        if limit > 0:
+            await db.execute("INSERT INTO budgets(user_id, category_id, limit_amount) VALUES(?,?,?)",
+                             (m.from_user.id, cat_id, limit))
+        await db.commit()
+    await m.answer("✅ Лимит сохранён." if limit > 0 else "🗑 Лимит убран.")
+
+# ---------------- регулярные траты
+
+@router.message(Command("recurring"))
+async def cmd_recurring(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, amount, currency, description, day FROM recurring WHERE user_id=?",
+                               (m.from_user.id,))
+        rows = await cur.fetchall()
+    text = "🔁 <b>Регулярные траты</b>\n\n"
+    text += ("\n".join(f"#{r[0]} — {r[3]}: {fmt(r[1])} {r[2]}, каждый месяц {r[4]}-го" for r in rows)
+             if rows else "Пока пусто.")
+    text += ("\n\nДобавить: <code>/recurring add 15 Подписка 5</code>\n"
+             "(сумма, описание, день месяца)\nУдалить: <code>/recurring del 1</code>")
+    args = m.text.split(maxsplit=1)
+    if len(args) == 1:
+        await m.answer(text)
+        return
+    parts = args[1].split()
+    if parts[0] == "add" and len(parts) >= 4:
+        amount = float(parts[1].replace(",", "."))
+        day = min(28, max(1, int(parts[-1])))
+        desc = " ".join(parts[2:-1]).capitalize()
+        op = {"type": "expense", "amount": amount, "currency": (await get_user(m.from_user.id))[1],
+              "description": desc}
+        cat_id, _ = await categorize(m.from_user.id, desc)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("INSERT INTO recurring(user_id,amount,currency,description,category_id,day) VALUES(?,?,?,?,?,?)",
+                             (m.from_user.id, amount, op["currency"], desc, cat_id, day))
+            await db.commit()
+        await m.answer(f"✅ Добавлено: {desc}, {fmt(amount)} {op['currency']} каждый месяц {day}-го.")
+    elif parts[0] == "del" and len(parts) == 2:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("DELETE FROM recurring WHERE id=? AND user_id=?", (int(parts[1]), m.from_user.id))
+            await db.commit()
+        await m.answer("🗑 Удалено.")
+    else:
+        await m.answer(text)
+
+async def recurring_loop():
+    """Раз в час проверяет, не пора ли внести регулярную трату."""
+    while True:
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("""SELECT r.id, r.user_id, r.amount, r.currency, r.description,
+                                                 r.category_id, r.day, u.tz
+                                          FROM recurring r JOIN users u ON u.user_id=r.user_id""")
+                rows = await cur.fetchall()
+            for rid, uid, amount, cur_, desc, cat_id, day, tz_name in rows:
+                tz = ZoneInfo(tz_name or DEFAULT_TZ)
+                now = datetime.now(tz)
+                marker = now.strftime("%Y-%m")
+                if now.day < day:
+                    continue
+                async with aiosqlite.connect(DB_PATH) as db:
+                    cur = await db.execute("SELECT last_posted FROM recurring WHERE id=?", (rid,))
+                    if (await cur.fetchone())[0] == marker:
+                        continue
+                user = await get_user(uid)
+                if not user or not user[1]:
+                    continue
+                amount_base, _ = await convert(amount, cur_, user[1])
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("""INSERT INTO transactions(user_id,type,amount,currency,amount_base,
+                                        base_currency,category_id,description,created_at,source)
+                                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                                     (uid, "expense", amount, cur_, amount_base, user[1], cat_id, desc,
+                                      datetime.now(timezone.utc).isoformat(), "recurring"))
+                    await db.execute("UPDATE recurring SET last_posted=? WHERE id=?", (marker, rid))
+                    await db.commit()
+                if bot:
+                    await bot.send_message(uid, f"🔁 Внёс регулярную трату: {desc} — {fmt(amount)} {cur_}")
+        except Exception as e:
+            log.warning("recurring loop: %s", e)
+        await asyncio.sleep(3600)
+
+async def backup_loop():
+    """Ежедневно шлёт файл базы в BACKUP_CHAT_ID (если задан)."""
+    while True:
+        await asyncio.sleep(24 * 3600)
+        if BACKUP_CHAT_ID and bot and os.path.exists(DB_PATH):
+            try:
+                with open(DB_PATH, "rb") as f:
+                    await bot.send_document(int(BACKUP_CHAT_ID),
+                                            BufferedInputFile(f.read(), "expenses_backup.db"),
+                                            caption="🗄 Ежедневный бэкап базы.")
+            except Exception as e:
+                log.warning("backup: %s", e)
+
+# ---------------------------------------------------------------- запуск
+
+async def on_startup():
+    await init_db()
+
+async def main():
+    global bot
+    if not BOT_TOKEN:
+        raise RuntimeError("Задай BOT_TOKEN в переменных окружения!")
+    await on_startup()
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    asyncio.create_task(recurring_loop())
+    asyncio.create_task(backup_loop())
+    if WEBHOOK_URL:
+        from aiohttp import web
+        from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+        await bot.set_webhook(WEBHOOK_URL)
+        app = web.Application()
+        app.router.add_get("/", lambda r: web.Response(text="ok"))  # health-check для cron-job.org
+        SimpleRequestHandler(dp, bot).register(app, path="/webhook")
+        setup_application(app, dp, bot=bot)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", PORT).start()
+        log.info("Webhook режим, порт %s", PORT)
+        await asyncio.Event().wait()
+    else:
+        log.info("Polling режим")
+        await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
