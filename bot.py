@@ -216,7 +216,7 @@ async def groq_categorize(description: str, cats):
               'Ответь строго JSON: {"category": "...", "description": "..."}')
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as s:
-            async with s.post("https://api.groq.com/openai/v1/audio/transcriptions",
+            async with s.post("https://api.groq.com/openai/v1/chat/completions",
                               headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
                               json={"model": "llama-3.1-8b-instant", "temperature": 0,
                                     "messages": [{"role": "user", "content": prompt}]}) as r:
