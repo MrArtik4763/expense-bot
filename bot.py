@@ -90,12 +90,21 @@ async def init_db():
         CREATE TABLE IF NOT EXISTS recurring(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, currency TEXT,
             description TEXT, category_id INTEGER, day INTEGER, last_posted TEXT);
+        CREATE TABLE IF NOT EXISTS savings_goals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT,
+            emoji TEXT, currency TEXT, created_at TEXT);
         CREATE TABLE IF NOT EXISTS savings_transactions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, type TEXT,
             amount REAL, currency TEXT, description TEXT, created_at TEXT);
         CREATE INDEX IF NOT EXISTS idx_savings_user_currency
             ON savings_transactions(user_id, currency);
         """)
+        try:
+            await db.execute("ALTER TABLE savings_transactions ADD COLUMN goal_id INTEGER")
+        except Exception:
+            pass  # колонка уже есть
+        await db.execute("""CREATE INDEX IF NOT EXISTS idx_savings_user_goal
+                            ON savings_transactions(user_id, goal_id)""")
         for col, ddl in [("digest", "INTEGER DEFAULT 0"), ("digest_last", "TEXT"),
                          ("salary_amount", "REAL"), ("salary_day", "INTEGER"),
                          ("salary_last", "TEXT"), ("report_last", "TEXT"),
@@ -398,11 +407,41 @@ def savings_home_kb():
     b = InlineKeyboardBuilder()
     b.button(text="➕ Пополнить", callback_data="savings:add")
     b.button(text="➖ Снять", callback_data="savings:withdraw")
-    b.button(text="📊 Графики и диаграммы", callback_data="savings:charts")
+    b.button(text="🎯 Мои цели", callback_data="savings:goals")
+    b.button(text="✨ Новая цель", callback_data="savings:goal_new")
+    b.button(text="📊 Графики по валютам", callback_data="savings:charts")
     b.button(text="📑 Excel по накоплениям", callback_data="savings:excel")
     b.button(text="🕓 История операций", callback_data="savings:history")
     b.button(text="🔄 Обновить", callback_data="savings:home")
-    b.adjust(2, 2, 2)
+    b.adjust(2, 2, 2, 2)
+    return b.as_markup()
+
+def savings_goal_selection_kb(action: str, goals):
+    b = InlineKeyboardBuilder()
+    for goal in goals:
+        amount = "0" if abs(goal["balance"]) < 1e-9 else f"{fmt(goal['balance'])} {CUR_SYMBOLS.get(goal['currency'], goal['currency'])}"
+        b.button(text=f"{goal['emoji']} {goal['name']} · {amount}",
+                 callback_data=f"savgoal:{action}:{goal['id']}")
+    b.button(text="📦 Без цели", callback_data=f"savgoal:{action}:0")
+    b.button(text="✨ Создать новую цель", callback_data="savings:goal_new")
+    b.button(text="↩️ Назад", callback_data="savings:home")
+    b.adjust(1)
+    return b.as_markup()
+
+def savings_goal_currency_kb():
+    b = InlineKeyboardBuilder()
+    for cur in CURRENCIES:
+        b.button(text=f"{cur} {CUR_SYMBOLS[cur]}", callback_data=f"savgoalnew:{cur}")
+    b.button(text="↩️ Назад", callback_data="savings:home")
+    b.adjust(3)
+    return b.as_markup()
+
+def savings_goal_actions_kb(goal_id: int):
+    b = InlineKeyboardBuilder()
+    b.button(text="➕ Пополнить", callback_data=f"savgoal:deposit:{goal_id}")
+    b.button(text="➖ Снять", callback_data=f"savgoal:withdraw:{goal_id}")
+    b.button(text="↩️ К накоплениям", callback_data="savings:home")
+    b.adjust(2, 1)
     return b.as_markup()
 
 def savings_currency_kb(action: str):
@@ -619,6 +658,16 @@ async def fetch_savings(user_id: int):
                                   ORDER BY created_at, id""", (user_id,))
         return await cur.fetchall()
 
+async def fetch_savings_detailed(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT t.id, t.type, t.amount, t.currency, t.description,
+                                         t.created_at, t.goal_id,
+                                         COALESCE(g.name, 'Без цели'), COALESCE(g.emoji, '📦')
+                                  FROM savings_transactions t
+                                  LEFT JOIN savings_goals g ON g.id=t.goal_id AND g.user_id=t.user_id
+                                  WHERE t.user_id=? ORDER BY t.created_at, t.id""", (user_id,))
+        return await cur.fetchall()
+
 async def get_savings_balances(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""SELECT currency,
@@ -630,18 +679,60 @@ async def get_savings_balances(user_id: int):
     return [{"currency": cur, "deposited": deposited, "withdrawn": withdrawn,
              "balance": deposited - withdrawn} for cur, deposited, withdrawn in rows]
 
+async def get_savings_goals(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT g.id, g.name, g.emoji, g.currency,
+                                         COALESCE(SUM(CASE WHEN t.type='deposit' THEN t.amount ELSE 0 END), 0),
+                                         COALESCE(SUM(CASE WHEN t.type='withdraw' THEN t.amount ELSE 0 END), 0)
+                                  FROM savings_goals g
+                                  LEFT JOIN savings_transactions t
+                                    ON t.goal_id=g.id AND t.user_id=g.user_id
+                                  WHERE g.user_id=? GROUP BY g.id ORDER BY g.id""", (user_id,))
+        rows = await cur.fetchall()
+    return [{"id": goal_id, "name": name, "emoji": emoji, "currency": currency,
+             "deposited": deposited, "withdrawn": withdrawn,
+             "balance": deposited - withdrawn}
+            for goal_id, name, emoji, currency, deposited, withdrawn in rows]
+
+async def get_savings_goal(user_id: int, goal_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT id, name, emoji, currency FROM savings_goals
+                                  WHERE id=? AND user_id=?""", (goal_id, user_id))
+        return await cur.fetchone()
+
+async def create_savings_goal(user_id: int, name: str, emoji: str, currency: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""INSERT INTO savings_goals(user_id,name,emoji,currency,created_at)
+                                  VALUES(?,?,?,?,?)""",
+                               (user_id, name, emoji, currency,
+                                datetime.now(timezone.utc).isoformat()))
+        await db.commit()
+        return cur.lastrowid
+
 async def savings_text(user_id: int):
     balances = await get_savings_balances(user_id)
+    nonzero = [item for item in balances if abs(item["balance"]) > 1e-9]
     lines = ["🏦 <b>Мои накопления</b>", ""]
-    if balances:
-        for item in balances:
+    if not nonzero:
+        lines.append("<b>0</b>")
+    else:
+        lines.append("<b>Всего по валютам:</b>")
+        for item in nonzero:
             cur = item["currency"]
             sym = CUR_SYMBOLS.get(cur, cur)
             lines.append(f"<b>{cur}: {fmt(item['balance'])} {sym}</b>")
-            lines.append(f"   Пополнено: {fmt(item['deposited'])} · Снято: {fmt(item['withdrawn'])}")
-    else:
-        lines.append("Пока пусто. Нажми «➕ Пополнить», выбери валюту и введи сумму.")
-    lines.extend(["", "Пополнения и снятия учитываются отдельно и не меняют основной баланс."])
+        goals = await get_savings_goals(user_id)
+        if goals:
+            lines.extend(["", "🎯 <b>По целям:</b>"])
+            for goal in goals:
+                if abs(goal["balance"]) < 1e-9:
+                    amount = "0"
+                else:
+                    sym = CUR_SYMBOLS.get(goal["currency"], goal["currency"])
+                    amount = f"{fmt(goal['balance'])} {sym}"
+                lines.append(f"{goal['emoji']} {goal['name']}: <b>{amount}</b>")
+    lines.extend(["", "Нажми «➕ Пополнить» — я спрошу, к какой цели добавить деньги.",
+                  "Пополнения и снятия не меняют основной баланс."])
     return "\n".join(lines)
 
 def parse_savings_entry(text: str):
@@ -654,23 +745,34 @@ def parse_savings_entry(text: str):
     return amount, (match.group(2) or "").strip()[:120]
 
 async def save_savings(user_id: int, action: str, amount: float,
-                       currency: str, description: str):
-    """Возвращает (id операции, новый остаток) или (None, текущий остаток) при нехватке средств."""
+                       currency: str, description: str, goal_id: int | None = None):
+    """Атомарно меняет остаток конкретной цели либо накоплений без цели."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
-        cur = await db.execute("""SELECT COALESCE(SUM(CASE WHEN type='deposit' THEN amount
+        if goal_id is not None:
+            cur = await db.execute("""SELECT currency FROM savings_goals
+                                      WHERE id=? AND user_id=?""", (goal_id, user_id))
+            goal = await cur.fetchone()
+            if not goal or goal[0] != currency:
+                await db.rollback()
+                raise ValueError("Цель накоплений не найдена или валюта не совпадает")
+            goal_where, goal_params = "goal_id=?", (goal_id,)
+        else:
+            goal_where, goal_params = "goal_id IS NULL", ()
+        cur = await db.execute(f"""SELECT COALESCE(SUM(CASE WHEN type='deposit' THEN amount
                                                                   ELSE -amount END), 0)
-                                  FROM savings_transactions WHERE user_id=? AND currency=?""",
-                               (user_id, currency))
+                                  FROM savings_transactions
+                                  WHERE user_id=? AND currency=? AND {goal_where}""",
+                               (user_id, currency, *goal_params))
         balance = (await cur.fetchone())[0]
         if action == "withdraw" and amount > balance + 1e-9:
             await db.rollback()
             return None, balance
         cur = await db.execute("""INSERT INTO savings_transactions(user_id,type,amount,currency,
-                                                                     description,created_at)
-                                  VALUES(?,?,?,?,?,?)""",
+                                                                     description,created_at,goal_id)
+                                  VALUES(?,?,?,?,?,?,?)""",
                                (user_id, action, amount, currency, description,
-                                datetime.now(timezone.utc).isoformat()))
+                                datetime.now(timezone.utc).isoformat(), goal_id))
         savings_id = cur.lastrowid
         new_balance = balance + amount if action == "deposit" else balance - amount
         await db.commit()
@@ -815,27 +917,29 @@ async def build_excel(user_id, start, end, title):
 async def build_savings_excel(user_id: int):
     user = await get_user(user_id)
     tz = ZoneInfo(user[2] or DEFAULT_TZ)
-    rows = await fetch_savings(user_id)
+    rows = await fetch_savings_detailed(user_id)
     balances = await get_savings_balances(user_id)
     wb = Workbook()
     head_fill = PatternFill("solid", fgColor="E2F0D9")
 
     ws = wb.active
     ws.title = "Операции накоплений"
-    ws.append(["№", "Дата", "Время", "Тип", "Описание", "Сумма", "Валюта",
+    ws.append(["№", "Дата", "Время", "Тип", "Цель", "Описание", "Сумма", "Валюта",
                "Остаток после операции"])
     for cell in ws[1]:
         cell.font = Font(bold=True)
         cell.fill = head_fill
     running = {}
     for row in rows:
-        savings_id, action, amount, cur, description, created = row
-        running[cur] = running.get(cur, 0) + (amount if action == "deposit" else -amount)
+        savings_id, action, amount, cur, description, created, goal_id, goal_name, goal_emoji = row
+        key = (goal_id, cur)
+        running[key] = running.get(key, 0) + (amount if action == "deposit" else -amount)
         dt = datetime.fromisoformat(created).astimezone(tz)
         ws.append([savings_id, dt.strftime("%d.%m.%Y"), dt.strftime("%H:%M"),
-                   "Пополнение" if action == "deposit" else "Снятие", description,
-                   round(amount, 2), cur, round(running[cur], 2)])
-    for col, width in zip("ABCDEFGH", [8, 12, 9, 14, 36, 14, 10, 24]):
+                   "Пополнение" if action == "deposit" else "Снятие",
+                   f"{goal_emoji} {goal_name}", description,
+                   round(amount, 2), cur, round(running[key], 2)])
+    for col, width in zip("ABCDEFGHI", [8, 12, 9, 14, 24, 36, 14, 10, 24]):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
@@ -857,7 +961,7 @@ async def build_savings_excel(user_id: int):
         cell.font = Font(bold=True)
         cell.fill = head_fill
     monthly = {}
-    for _, action, amount, cur, _, created in rows:
+    for _, action, amount, cur, _, created, *_ in rows:
         month = datetime.fromisoformat(created).astimezone(tz).strftime("%Y-%m")
         slot = monthly.setdefault((month, cur), [0.0, 0.0])
         slot[0 if action == "deposit" else 1] += amount
@@ -866,6 +970,23 @@ async def build_savings_excel(user_id: int):
                     round(deposited - withdrawn, 2)])
     for col, width in zip("ABCDE", [12, 12, 16, 16, 16]):
         ws3.column_dimensions[col].width = width
+
+    ws4 = wb.create_sheet("По целям")
+    ws4.append(["Цель", "Валюта", "Пополнено", "Снято", "Текущий остаток"])
+    for cell in ws4[1]:
+        cell.font = Font(bold=True)
+        cell.fill = head_fill
+    by_goal = {}
+    for _, action, amount, cur, _, _, goal_id, goal_name, goal_emoji in rows:
+        key = (goal_id, goal_name, goal_emoji, cur)
+        slot = by_goal.setdefault(key, [0.0, 0.0])
+        slot[0 if action == "deposit" else 1] += amount
+    for (_, goal_name, goal_emoji, cur), (deposited, withdrawn) in sorted(
+            by_goal.items(), key=lambda item: (item[0][1], item[0][3])):
+        ws4.append([f"{goal_emoji} {goal_name}", cur, round(deposited, 2),
+                    round(withdrawn, 2), round(deposited - withdrawn, 2)])
+    for col, width in zip("ABCDE", [28, 12, 16, 16, 20]):
+        ws4.column_dimensions[col].width = width
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -888,6 +1009,7 @@ class Form(StatesGroup):
     initial_balance = State()
     quick_income = State()
     savings_amount = State()
+    savings_goal_name = State()
 
 HELP = (
     "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
@@ -1010,27 +1132,148 @@ async def cb_balance_set(cq: CallbackQuery, state: FSMContext):
 
 # ---------------- накопления
 
+async def send_savings_charts(m: Message, user_id: int):
+    """Сразу показывает обе диаграммы; валюты объединяются по текущему эквиваленту."""
+    user = await get_user(user_id)
+    if not user or not user[1]:
+        return
+    rows = await fetch_savings(user_id)
+    balances = await get_savings_balances(user_id)
+    if not rows or not any(item["balance"] > 0 for item in balances):
+        return
+    base, tz = user[1], ZoneInfo(user[2] or DEFAULT_TZ)
+    pie, missing_pie = await savings_currency_chart(balances, base)
+    dynamics, missing_dynamics = await savings_dynamics_chart(rows, tz, base)
+    await m.answer(
+        f"📊 <b>Накопления по валютам</b>\nВсе валюты уже на диаграммах. Для совмещения "
+        f"используется эквивалент в {base} по текущим курсам; подписи и остатки — в исходных валютах.")
+    if pie:
+        await m.answer_photo(BufferedInputFile(pie, "savings_currencies.png"),
+                             caption="Распределение накоплений по валютам")
+    if dynamics:
+        await m.answer_photo(BufferedInputFile(dynamics, "savings_dynamics.png"),
+                             caption="Динамика накоплений с учётом пополнений и снятий")
+    missing = missing_pie | missing_dynamics
+    if missing:
+        await m.answer("Не удалось получить курс для: " + ", ".join(sorted(missing)) +
+                       ". Эти валюты не включены в диаграммы, но их остатки сохранены.")
+
+async def show_savings_home(m: Message, user_id: int):
+    await m.answer(await savings_text(user_id), reply_markup=savings_home_kb())
+    await send_savings_charts(m, user_id)
+
 @router.message(Command("savings"))
 @router.message(F.text == "🏦 Накопления")
 async def cmd_savings(m: Message, state: FSMContext):
     await state.clear()
     await ensure_user(m.from_user.id, m.from_user.username)
-    await m.answer(await savings_text(m.from_user.id), reply_markup=savings_home_kb())
+    await show_savings_home(m, m.from_user.id)
 
 @router.callback_query(F.data == "savings:home")
 async def cb_savings_home(cq: CallbackQuery, state: FSMContext):
     await state.clear()
-    await cq.message.answer(await savings_text(cq.from_user.id),
-                            reply_markup=savings_home_kb())
     await cq.answer()
+    await show_savings_home(cq.message, cq.from_user.id)
 
 @router.callback_query(F.data.in_({"savings:add", "savings:withdraw"}))
 async def cb_savings_action(cq: CallbackQuery, state: FSMContext):
     await state.clear()
     action = "deposit" if cq.data == "savings:add" else "withdraw"
-    title = "пополнить" if action == "deposit" else "снять"
-    await cq.message.edit_text(f"🏦 В какой валюте хочешь {title} накопления?",
-                               reply_markup=savings_currency_kb(action))
+    goals = await get_savings_goals(cq.from_user.id)
+    title = "Куда добавить накопления?" if action == "deposit" else "Откуда снять накопления?"
+    await cq.message.edit_text(f"🏦 <b>{title}</b>\nВыбери цель или «Без цели»:",
+                               reply_markup=savings_goal_selection_kb(action, goals))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("savgoal:"))
+async def cb_savings_goal_selected(cq: CallbackQuery, state: FSMContext):
+    _, action, goal_raw = cq.data.split(":")
+    goal_id = int(goal_raw)
+    if action not in ("deposit", "withdraw"):
+        await cq.answer("Неизвестное действие", show_alert=True)
+        return
+    if goal_id == 0:
+        await state.clear()
+        title = "пополнить" if action == "deposit" else "снять"
+        await cq.message.edit_text(f"🏦 В какой валюте хочешь {title} накопления без цели?",
+                                   reply_markup=savings_currency_kb(action))
+        await cq.answer()
+        return
+    goal = await get_savings_goal(cq.from_user.id, goal_id)
+    if not goal:
+        await cq.answer("Цель не найдена", show_alert=True)
+        return
+    _, name, emoji, currency = goal
+    await state.clear()
+    await state.update_data(savings_action=action, savings_currency=currency,
+                            savings_goal_id=goal_id, savings_goal_name=name,
+                            savings_goal_emoji=emoji)
+    await state.set_state(Form.savings_amount)
+    example = "100 На отпуск" if action == "deposit" else "30 Снял на покупки"
+    verb = "пополнения" if action == "deposit" else "снятия"
+    await cq.message.edit_text(
+        f"{emoji} <b>{name}</b> · {currency}\nВведи сумму {verb} и, если хочешь, комментарий.\n"
+        f"Например: <code>{example}</code>")
+    await cq.answer()
+
+@router.callback_query(F.data == "savings:goals")
+async def cb_savings_goals(cq: CallbackQuery):
+    await cq.answer()
+    goals = await get_savings_goals(cq.from_user.id)
+    if not goals:
+        b = InlineKeyboardBuilder()
+        b.button(text="✨ Создать первую цель", callback_data="savings:goal_new")
+        b.button(text="↩️ Назад", callback_data="savings:home")
+        b.adjust(1)
+        await cq.message.answer("Целей пока нет. Создай причину копить: «Отпуск», «Машина», "
+                                "«Подушка безопасности» — любую свою.", reply_markup=b.as_markup())
+    else:
+        for goal in goals:
+            amount = "0" if abs(goal["balance"]) < 1e-9 else f"{fmt(goal['balance'])} {CUR_SYMBOLS.get(goal['currency'], goal['currency'])}"
+            await cq.message.answer(
+                f"{goal['emoji']} <b>{goal['name']}</b>\nОстаток: <b>{amount}</b>\n"
+                f"Пополнено: {fmt(goal['deposited'])} · Снято: {fmt(goal['withdrawn'])}",
+                reply_markup=savings_goal_actions_kb(goal["id"]))
+
+@router.callback_query(F.data == "savings:goal_new")
+async def cb_savings_goal_new(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(Form.savings_goal_name)
+    await cq.message.edit_text("✨ <b>Новая цель накоплений</b>\n\n"
+                               "Напиши, для чего копишь. Например: <code>🏖 Отпуск</code>, "
+                               "<code>🚗 Машина</code> или просто <code>Подушка безопасности</code>.")
+    await cq.answer()
+
+@router.message(Form.savings_goal_name, F.text)
+async def on_savings_goal_name(m: Message, state: FSMContext):
+    raw = re.sub(r"[<>]", "", m.text.strip())
+    parts = raw.split(maxsplit=1)
+    if len(parts) == 2 and not parts[0].isalnum():
+        emoji, name = parts[0], parts[1]
+    else:
+        emoji, name = "🎯", raw
+    name = name.strip()[:60]
+    if not name:
+        await m.answer("Напиши название цели, например: «Отпуск».")
+        return
+    await state.update_data(goal_name=name, goal_emoji=emoji)
+    await m.answer(f"{emoji} <b>{name}</b>\nТеперь выбери валюту этой цели:",
+                   reply_markup=savings_goal_currency_kb())
+
+@router.callback_query(F.data.startswith("savgoalnew:"))
+async def cb_savings_goal_new_currency(cq: CallbackQuery, state: FSMContext):
+    currency = cq.data.split(":")[1]
+    data = await state.get_data()
+    if currency not in CURRENCIES or not data.get("goal_name"):
+        await state.clear()
+        await cq.answer("Не удалось создать цель, попробуй ещё раз", show_alert=True)
+        return
+    goal_id = await create_savings_goal(cq.from_user.id, data["goal_name"],
+                                        data["goal_emoji"], currency)
+    await state.clear()
+    await cq.message.edit_text(
+        f"✅ Цель создана: {data['goal_emoji']} <b>{data['goal_name']}</b> · {currency}\n"
+        "Можешь сразу пополнить её.", reply_markup=savings_goal_actions_kb(goal_id))
     await cq.answer()
 
 @router.callback_query(F.data.startswith("savcur:"))
@@ -1039,7 +1282,9 @@ async def cb_savings_currency(cq: CallbackQuery, state: FSMContext):
     if action not in ("deposit", "withdraw") or currency not in CURRENCIES:
         await cq.answer("Неизвестная валюта", show_alert=True)
         return
-    await state.update_data(savings_action=action, savings_currency=currency)
+    await state.update_data(savings_action=action, savings_currency=currency,
+                            savings_goal_id=None, savings_goal_name="Без цели",
+                            savings_goal_emoji="📦")
     await state.set_state(Form.savings_amount)
     example = "100 На отпуск" if action == "deposit" else "30 Снял на покупки"
     verb = "пополнения" if action == "deposit" else "снятия"
@@ -1048,7 +1293,7 @@ async def cb_savings_currency(cq: CallbackQuery, state: FSMContext):
         f"Например: <code>{example}</code>")
     await cq.answer()
 
-@router.message(Form.savings_amount)
+@router.message(Form.savings_amount, F.text)
 async def on_savings_amount(m: Message, state: FSMContext):
     data = await state.get_data()
     parsed = parse_savings_entry(m.text)
@@ -1058,40 +1303,52 @@ async def on_savings_amount(m: Message, state: FSMContext):
         return
     action = data.get("savings_action")
     currency = data.get("savings_currency")
+    goal_id = data.get("savings_goal_id")
     if action not in ("deposit", "withdraw") or currency not in CURRENCIES:
         await state.clear()
         await m.answer("Не удалось восстановить операцию. Открой «🏦 Накопления» и попробуй ещё раз.")
         return
+    goal_name = data.get("savings_goal_name", "Без цели")
+    goal_emoji = data.get("savings_goal_emoji", "📦")
+    if goal_id is not None:
+        goal = await get_savings_goal(m.from_user.id, goal_id)
+        if not goal or goal[3] != currency:
+            await state.clear()
+            await m.answer("Цель не найдена. Открой «🏦 Накопления» и выбери её ещё раз.")
+            return
     amount, description = parsed
     description = description or ("Пополнение" if action == "deposit" else "Снятие")
     savings_id, balance = await save_savings(m.from_user.id, action, amount,
-                                             currency, description)
+                                             currency, description, goal_id=goal_id)
     sym = CUR_SYMBOLS.get(currency, currency)
     if savings_id is None:
-        await m.answer(f"Недостаточно накоплений в {currency}: доступно "
-                       f"<b>{fmt(balance)} {sym}</b>.\nВведи меньшую сумму или вернись через /savings.")
+        available = "0" if abs(balance) < 1e-9 else f"{fmt(balance)} {sym}"
+        await m.answer(f"Недостаточно средств в цели «{goal_name}»: доступно <b>{available}</b>.\n"
+                       "Введи меньшую сумму или вернись через /savings.")
         return
     await state.clear()
     if action == "deposit":
-        text = f"✅ Накопления пополнены на <b>{fmt(amount)} {sym}</b>"
+        text = f"✅ Добавлено <b>{fmt(amount)} {sym}</b>"
     else:
-        text = f"✅ Снято с накоплений <b>{fmt(amount)} {sym}</b>"
-    await m.answer(f"{text}\n📝 {description}\n🏦 Остаток в {currency}: "
-                   f"<b>{fmt(balance)} {sym}</b>", reply_markup=savings_home_kb())
+        text = f"✅ Снято <b>{fmt(amount)} {sym}</b>"
+    remaining = "0" if abs(balance) < 1e-9 else f"{fmt(balance)} {sym}"
+    await m.answer(f"{text}\n{goal_emoji} Цель: <b>{goal_name}</b>\n📝 {description}\n"
+                   f"🏦 Остаток цели: <b>{remaining}</b>", reply_markup=savings_home_kb())
 
 @router.callback_query(F.data == "savings:history")
 async def cb_savings_history(cq: CallbackQuery):
-    rows = await fetch_savings(cq.from_user.id)
+    rows = await fetch_savings_detailed(cq.from_user.id)
     if not rows:
         await cq.answer("Операций с накоплениями пока нет", show_alert=True)
         return
     user = await get_user(cq.from_user.id)
     tz = ZoneInfo((user[2] if user else None) or DEFAULT_TZ)
     lines = ["🕓 <b>Последние операции с накоплениями</b>", ""]
-    for _, action, amount, cur, description, created in reversed(rows[-10:]):
+    for _, action, amount, cur, description, created, _, goal_name, goal_emoji in reversed(rows[-10:]):
         dt = datetime.fromisoformat(created).astimezone(tz).strftime("%d.%m.%Y %H:%M")
         sign = "+" if action == "deposit" else "−"
-        lines.append(f"{dt} · {description}\n{sign}{fmt(amount)} {CUR_SYMBOLS.get(cur, cur)} ({cur})")
+        lines.append(f"{dt} · {goal_emoji} {goal_name}\n{description}\n"
+                     f"{sign}{fmt(amount)} {CUR_SYMBOLS.get(cur, cur)} ({cur})")
     await cq.message.answer("\n".join(lines), reply_markup=savings_home_kb())
     await cq.answer()
 
@@ -1101,28 +1358,11 @@ async def cb_savings_charts(cq: CallbackQuery):
     if not user or not user[1]:
         await cq.answer("Сначала выбери основную валюту через /currency", show_alert=True)
         return
-    rows = await fetch_savings(cq.from_user.id)
-    if not rows:
+    if not await fetch_savings(cq.from_user.id):
         await cq.answer("Сначала добавь хотя бы одно пополнение", show_alert=True)
         return
     await cq.answer("Готовлю графики…")
-    base, tz = user[1], ZoneInfo(user[2] or DEFAULT_TZ)
-    balances = await get_savings_balances(cq.from_user.id)
-    pie, missing_pie = await savings_currency_chart(balances, base)
-    dynamics, missing_dynamics = await savings_dynamics_chart(rows, tz, base)
-    await cq.message.answer(
-        f"📊 <b>Накопления: графики</b>\nДля совмещения валют использован эквивалент в {base} "
-        "по текущим курсам. Точные суммы по каждой валюте указаны в разделе «🏦 Накопления».")
-    if pie:
-        await cq.message.answer_photo(BufferedInputFile(pie, "savings_currencies.png"),
-                                      caption="Распределение текущих накоплений по валютам")
-    if dynamics:
-        await cq.message.answer_photo(BufferedInputFile(dynamics, "savings_dynamics.png"),
-                                      caption="Изменение суммы накоплений с учётом пополнений и снятий")
-    missing = missing_pie | missing_dynamics
-    if missing:
-        await cq.message.answer("Не удалось получить курс для: " + ", ".join(sorted(missing)) +
-                                ". Эти валюты не включены в диаграммы, но их остатки сохранены.")
+    await send_savings_charts(cq.message, cq.from_user.id)
     await cq.message.answer(await savings_text(cq.from_user.id), reply_markup=savings_home_kb())
 
 @router.callback_query(F.data == "savings:excel")
@@ -1134,7 +1374,7 @@ async def cb_savings_excel(cq: CallbackQuery):
     data, filename = await build_savings_excel(cq.from_user.id)
     await cq.message.answer_document(
         BufferedInputFile(data, filename),
-        caption="📑 Накопления за всё время. Листы: Операции накоплений, По валютам, По месяцам.")
+        caption="📑 Накопления за всё время. Листы: Операции накоплений, По валютам, По месяцам, По целям.")
 
 # ---------------- добавление операции
 
