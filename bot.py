@@ -25,7 +25,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+                           InlineKeyboardMarkup, KeyboardButton, Message,
+                           ReplyKeyboardMarkup)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -85,6 +86,13 @@ async def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, currency TEXT,
             description TEXT, category_id INTEGER, day INTEGER, last_posted TEXT);
         """)
+        for col, ddl in [("digest", "INTEGER DEFAULT 0"), ("digest_last", "TEXT"),
+                         ("salary_amount", "REAL"), ("salary_day", "INTEGER"),
+                         ("salary_last", "TEXT"), ("report_last", "TEXT")]:
+            try:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+            except Exception:
+                pass  # колонка уже есть
         await db.commit()
 
 async def get_user(user_id: int):
@@ -229,6 +237,29 @@ async def groq_categorize(description: str, cats):
         return None
 
 # ---------------------------------------------------------------- клавиатуры
+
+def main_menu_kb():
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text="➕ Трата"), KeyboardButton(text="💰 Доход")],
+        [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="📑 Excel")],
+        [KeyboardButton(text="🎯 Бюджеты"), KeyboardButton(text="⚙️ Ещё")],
+    ], resize_keyboard=True)
+
+def extra_kb(digest_on: bool):
+    b = InlineKeyboardBuilder()
+    b.button(text="💼 Настроить зарплату", callback_data="salary:start")
+    b.button(text=("🔔 Дайджест: вкл" if digest_on else "🔕 Дайджест: выкл"),
+             callback_data="digest:toggle")
+    b.button(text="💱 Сменить валюту", callback_data="more:currency")
+    b.adjust(1)
+    return b.as_markup()
+
+def stats_nav_kb(code: str):
+    b = InlineKeyboardBuilder()
+    b.button(text="📑 Excel за этот период", callback_data=f"excel:{code}")
+    b.button(text="🔄 Другой период", callback_data="periods")
+    b.adjust(1)
+    return b.as_markup()
 
 def currency_kb():
     b = InlineKeyboardBuilder()
@@ -460,17 +491,24 @@ class Form(StatesGroup):
     edit_amount = State()
     budget_amount = State()
     add_category = State()
+    salary_amount = State()
+    salary_day = State()
+    salary_custom = State()
 
 HELP = (
     "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
     "Доход — с плюсом или словом: «+2000 зарплата».\n"
     "Голосовые тоже понимаю (если настроен GROQ_API_KEY).\n\n"
+    "Кнопки внизу экрана — главное меню.\n\n"
     "📊 /stats — статистика и диаграммы\n"
     "📑 /excel — выгрузка в Excel\n"
     "🕓 /last — последние операции (изменить/удалить)\n"
+    "↩️ /undo — отменить последнюю операцию\n"
+    "🔎 /find кофе — поиск трат по слову\n"
     "🗂 /categories — категории\n"
     "🎯 /budget — лимиты на месяц\n"
     "🔁 /recurring — регулярные траты\n"
+    "💼 /salary — зарплата: спрошу каждый месяц\n"
     "💱 /currency — сменить валюту\n"
     "❓ /help — эта справка")
 
@@ -483,7 +521,12 @@ async def cmd_start(m: Message):
                        "я её запомню, сменить можно в любой момент командой /currency.",
                        reply_markup=currency_kb())
     else:
-        await m.answer(f"С возвращением! Валюта: <b>{user[1]}</b>.\n\n{HELP}")
+        await m.answer(f"С возвращением! Валюта: <b>{user[1]}</b>.\n\n{HELP}",
+                       reply_markup=main_menu_kb())
+
+@router.message(Command("menu"))
+async def cmd_menu(m: Message):
+    await m.answer("Главное меню 👇", reply_markup=main_menu_kb())
 
 @router.message(Command("help"))
 async def cmd_help(m: Message):
@@ -498,7 +541,8 @@ async def cmd_currency(m: Message):
 async def cb_currency(cq: CallbackQuery):
     cur = cq.data.split(":")[1]
     await set_currency(cq.from_user.id, cur)
-    await cq.message.edit_text(f"Готово! Основная валюта: <b>{cur} {CUR_SYMBOLS[cur]}</b> ✅\n\n{HELP}")
+    await cq.message.edit_text(f"Готово! Основная валюта: <b>{cur} {CUR_SYMBOLS[cur]}</b> ✅")
+    await cq.message.answer(HELP, reply_markup=main_menu_kb())
     await cq.answer()
 
 # ---------------- добавление операции
@@ -580,6 +624,209 @@ async def handle_operation(m: Message, text: str, source="text"):
                    reply_markup=confirm_kb(tx_id))
     if op["type"] == "expense":
         await check_budget(m, m.from_user.id, cat_id)
+
+# ---------------- главное меню (кнопки)
+
+@router.message(F.text == "➕ Трата")
+async def menu_expense(m: Message):
+    await m.answer("Напиши трату сообщением, например:\n«кофе 5,50» · «продукты 34» · «такси 12$»\n\nИли продиктуй голосовое 🎙")
+
+@router.message(F.text == "💰 Доход")
+async def menu_income(m: Message):
+    await m.answer("Напиши доход с плюсом: «+2000 зарплата», «+50 кэшбэк».\n\n"
+                   "А через /salary я буду сам спрашивать про зарплату каждый месяц 💼")
+
+@router.message(F.text == "📊 Статистика")
+async def menu_stats(m: Message):
+    await cmd_stats(m)
+
+@router.message(F.text == "📑 Excel")
+async def menu_excel(m: Message):
+    await cmd_excel(m)
+
+@router.message(F.text == "🎯 Бюджеты")
+async def menu_budget(m: Message):
+    await cmd_budget(m)
+
+@router.message(F.text == "⚙️ Ещё")
+async def menu_more(m: Message):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT digest FROM users WHERE user_id=?", (m.from_user.id,))
+        row = await cur.fetchone()
+    await m.answer("⚙️ <b>Дополнительно</b>\n\n"
+                   "🗂 /categories — категории\n"
+                   "🔁 /recurring — регулярные траты\n"
+                   "🕓 /last — изменить или удалить операции\n"
+                   "↩️ /undo — отменить последнюю\n"
+                   "🔎 /find слово — поиск трат\n"
+                   "❓ /help — справка",
+                   reply_markup=extra_kb(bool(row and row[0])))
+
+@router.callback_query(F.data == "more:currency")
+async def cb_more_currency(cq: CallbackQuery):
+    await cq.message.answer("Выбери основную валюту:", reply_markup=currency_kb())
+    await cq.answer()
+
+@router.callback_query(F.data == "periods")
+async def cb_periods(cq: CallbackQuery):
+    await cq.message.answer("За какой период?", reply_markup=period_kb("stats"))
+    await cq.answer()
+
+# ---------------- зарплата
+
+@router.message(Command("salary"))
+async def cmd_salary(m: Message, state: FSMContext):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    await state.set_state(Form.salary_amount)
+    await m.answer("💼 Какая у тебя зарплата? Введи сумму (в твоей валюте).\n"
+                   "0 — отключить напоминания.")
+
+@router.callback_query(F.data == "salary:start")
+async def cb_salary_start(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.salary_amount)
+    await cq.message.answer("💼 Введи сумму зарплаты (в твоей валюте). 0 — отключить.")
+    await cq.answer()
+
+@router.message(Form.salary_amount)
+async def on_salary_amount(m: Message, state: FSMContext):
+    try:
+        amount = float(m.text.replace(",", "."))
+    except ValueError:
+        await m.answer("Это не число, попробуй ещё раз:")
+        return
+    if amount <= 0:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE users SET salary_amount=NULL, salary_day=NULL WHERE user_id=?",
+                             (m.from_user.id,))
+            await db.commit()
+        await state.clear()
+        await m.answer("🔕 Напоминания о зарплате отключены.")
+        return
+    await state.update_data(salary=amount)
+    await state.set_state(Form.salary_day)
+    await m.answer("Какого числа обычно приходит зарплата? Введи день месяца (1–28):")
+
+@router.message(Form.salary_day)
+async def on_salary_day(m: Message, state: FSMContext):
+    try:
+        day = int(m.text)
+        assert 1 <= day <= 28
+    except (ValueError, AssertionError):
+        await m.answer("Введи число от 1 до 28:")
+        return
+    data = await state.get_data()
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET salary_amount=?, salary_day=?, salary_last=NULL WHERE user_id=?",
+                         (data["salary"], day, m.from_user.id))
+        await db.commit()
+    await m.answer(f"✅ Готово! Каждого {day}-го числа буду спрашивать, пришла ли зарплата "
+                   f"{fmt(data['salary'])}, и вносить доход одной кнопкой.")
+
+@router.callback_query(F.data == "salary_yes")
+async def cb_salary_yes(cq: CallbackQuery):
+    uid = cq.from_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT salary_amount FROM users WHERE user_id=?", (uid,))
+        amount = (await cur.fetchone())[0]
+        marker = datetime.now(ZoneInfo(DEFAULT_TZ)).strftime("%Y-%m")
+        await db.execute("UPDATE users SET salary_last=? WHERE user_id=?", (marker, uid))
+        await db.commit()
+    user = await get_user(uid)
+    await save_tx(uid, {"type": "income", "amount": amount, "currency": user[1],
+                        "description": "Зарплата"})
+    await cq.message.edit_text(f"✅ Зарплата {fmt(amount)} {user[1]} внесена в доходы. Молодец, что ведёшь учёт! 💪")
+    await cq.answer()
+
+@router.callback_query(F.data == "salary_other")
+async def cb_salary_other(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.salary_custom)
+    await cq.message.answer("Введи фактическую сумму:")
+    await cq.answer()
+
+@router.message(Form.salary_custom)
+async def on_salary_custom(m: Message, state: FSMContext):
+    await state.clear()
+    try:
+        amount = float(m.text.replace(",", "."))
+    except ValueError:
+        await m.answer("Это не число. Если передумаешь — просто напиши «+сумма зарплата».")
+        return
+    uid = m.from_user.id
+    user = await get_user(uid)
+    await save_tx(uid, {"type": "income", "amount": amount, "currency": user[1],
+                        "description": "Зарплата"})
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET salary_last=? WHERE user_id=?",
+                         (datetime.now(ZoneInfo(DEFAULT_TZ)).strftime("%Y-%m"), uid))
+        await db.commit()
+    await m.answer(f"✅ Доход {fmt(amount)} {user[1]} записан.")
+
+@router.callback_query(F.data == "salary_later")
+async def cb_salary_later(cq: CallbackQuery):
+    uid = cq.from_user.id
+    today = datetime.now(ZoneInfo(DEFAULT_TZ)).strftime("%Y-%m-%d")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET salary_last=? WHERE user_id=?", (today, uid))
+        await db.commit()
+    await cq.message.edit_text("Ок, напомню завтра 👌")
+    await cq.answer()
+
+# ---------------- дайджест
+
+@router.callback_query(F.data == "digest:toggle")
+async def cb_digest(cq: CallbackQuery):
+    uid = cq.from_user.id
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT digest FROM users WHERE user_id=?", (uid,))
+        row = await cur.fetchone()
+        new = 0 if (row and row[0]) else 1
+        await db.execute("UPDATE users SET digest=? WHERE user_id=?", (new, uid))
+        await db.commit()
+    await cq.message.edit_reply_markup(reply_markup=extra_kb(bool(new)))
+    await cq.answer("Дайджест включён: каждый день в 21:00 итоги дня 🔔" if new
+                    else "Дайджест выключен 🔕")
+
+# ---------------- поиск и отмена
+
+@router.message(Command("find"))
+async def cmd_find(m: Message):
+    query = m.text.split(maxsplit=1)
+    if len(query) < 2:
+        await m.answer("Напиши, что искать: /find кофе")
+        return
+    q = f"%{query[1].lower()}%"
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT t.amount,t.currency,t.description,t.created_at,c.name,t.type
+                                  FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
+                                  WHERE t.user_id=? AND LOWER(t.description) LIKE ?
+                                  ORDER BY t.id DESC LIMIT 15""", (m.from_user.id, q))
+        rows = await cur.fetchall()
+    if not rows:
+        await m.answer("Ничего не нашёл 🤷")
+        return
+    user = await get_user(m.from_user.id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    lines = [f"🔎 Нашёл {len(rows)} операций:"]
+    for amount, cur_, desc, created, cat, typ in rows:
+        d = datetime.fromisoformat(created).astimezone(tz).strftime("%d.%m.%Y")
+        icon = "💰" if typ == "income" else "💸"
+        lines.append(f"{icon} {d} — {desc} ({cat or 'Прочее'}): {fmt(amount)} {cur_}")
+    await m.answer("\n".join(lines))
+
+@router.message(Command("undo"))
+async def cmd_undo(m: Message):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT id, amount, currency, description FROM transactions
+                                  WHERE user_id=? ORDER BY id DESC LIMIT 1""", (m.from_user.id,))
+        row = await cur.fetchone()
+        if not row:
+            await m.answer("Отменять нечего — операций нет.")
+            return
+        await db.execute("DELETE FROM transactions WHERE id=?", (row[0],))
+        await db.commit()
+    await m.answer(f"↩️ Удалена последняя операция: {row[3]} — {fmt(row[1])} {row[2]}")
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def on_text(m: Message):
@@ -730,6 +977,7 @@ async def cb_stats(cq: CallbackQuery):
         daily = daily_chart(rows, tz)
         if daily:
             await cq.message.answer_photo(BufferedInputFile(daily, "daily.png"))
+        await cq.message.answer("Что дальше?", reply_markup=stats_nav_kb(code))
     await cq.answer()
 
 @router.message(Command("excel"))
@@ -901,6 +1149,62 @@ async def recurring_loop():
             log.warning("recurring loop: %s", e)
         await asyncio.sleep(3600)
 
+async def personal_scheduler():
+    """Зарплата, дайджест в 21:00, автоотчёт 1-го числа."""
+    while True:
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("""SELECT user_id, base_currency, tz, salary_amount, salary_day,
+                                                 salary_last, digest, digest_last, report_last
+                                          FROM users WHERE base_currency IS NOT NULL""")
+                users = await cur.fetchall()
+            for uid, base, tz_name, sal, sal_day, sal_last, digest, dig_last, rep_last in users:
+                tz = ZoneInfo(tz_name or DEFAULT_TZ)
+                now = datetime.now(tz)
+                today = now.strftime("%Y-%m-%d")
+                marker = now.strftime("%Y-%m")
+                # зарплата
+                if sal and sal_day and now.day >= sal_day and sal_last != marker and sal_last != today:
+                    kb = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text=f"✅ Да, внести {fmt(sal)} {base}", callback_data="salary_yes")],
+                        [InlineKeyboardButton(text="✏️ Другая сумма", callback_data="salary_other"),
+                         InlineKeyboardButton(text="⏰ Позже", callback_data="salary_later")]])
+                    await bot.send_message(uid, f"💼 Зарплата пришла? Обычно это {fmt(sal)} {base}. "
+                                                "Внести в доходы?", reply_markup=kb)
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute("UPDATE users SET salary_last=? WHERE user_id=?", (today, uid))
+                        await db.commit()
+                # дайджест в 21:00
+                if digest and now.hour == 21 and now.minute < 15 and dig_last != today:
+                    start, end, _, _ = period_range("today", tz)
+                    rows = await fetch_tx(uid, start, end)
+                    total = sum(r[3] for r in rows)
+                    text = f"🌙 <b>Итоги дня</b>\n💸 Потрачено: {fmt(total)} {base}"
+                    if rows:
+                        top = by_category(rows)[:3]
+                        text += "\n" + "\n".join(f"{e} {n}: {fmt(s)}" for (n, e), s in top)
+                    else:
+                        text += "\nСегодня без трат — отличный день! 🎉"
+                    await bot.send_message(uid, text)
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute("UPDATE users SET digest_last=? WHERE user_id=?", (today, uid))
+                        await db.commit()
+                # автоотчёт 1-го числа в 10:00
+                if now.day == 1 and now.hour == 10 and now.minute < 15 and rep_last != marker:
+                    text, rows, _ = await stats_text(uid, "prevmonth")
+                    await bot.send_message(uid, "📅 Автоотчёт за прошлый месяц:\n\n" + text)
+                    if rows:
+                        _, _, _, title = period_range("prevmonth", tz)
+                        pie = pie_chart(rows, title)
+                        if pie:
+                            await bot.send_photo(uid, BufferedInputFile(pie, "pie.png"))
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute("UPDATE users SET report_last=? WHERE user_id=?", (marker, uid))
+                        await db.commit()
+        except Exception as e:
+            log.warning("personal scheduler: %s", e)
+        await asyncio.sleep(900)
+
 async def backup_loop():
     """Ежедневно шлёт файл базы в BACKUP_CHAT_ID (если задан)."""
     while True:
@@ -927,6 +1231,7 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     asyncio.create_task(recurring_loop())
+    asyncio.create_task(personal_scheduler())
     asyncio.create_task(backup_loop())
     if WEBHOOK_URL:
         from aiohttp import web
