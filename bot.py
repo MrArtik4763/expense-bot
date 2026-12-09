@@ -87,6 +87,11 @@ async def init_db():
         CREATE TABLE IF NOT EXISTS recurring(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, currency TEXT,
             description TEXT, category_id INTEGER, day INTEGER, last_posted TEXT);
+        CREATE TABLE IF NOT EXISTS savings_transactions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, type TEXT,
+            amount REAL, currency TEXT, description TEXT, created_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_savings_user_currency
+            ON savings_transactions(user_id, currency);
         """)
         for col, ddl in [("digest", "INTEGER DEFAULT 0"), ("digest_last", "TEXT"),
                          ("salary_amount", "REAL"), ("salary_day", "INTEGER"),
@@ -274,8 +279,8 @@ def main_menu_kb():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="➕ Трата"), KeyboardButton(text="💰 Доход")],
         [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
-        [KeyboardButton(text="📑 Excel"), KeyboardButton(text="🎯 Бюджеты")],
-        [KeyboardButton(text="⚙️ Ещё")],
+        [KeyboardButton(text="🏦 Накопления"), KeyboardButton(text="🎯 Бюджеты")],
+        [KeyboardButton(text="📑 Excel"), KeyboardButton(text="⚙️ Ещё")],
     ], resize_keyboard=True)
 
 def extra_kb(digest_on: bool):
@@ -293,6 +298,25 @@ def balance_kb():
     b.button(text="✏️ Изменить начальный баланс", callback_data="balance:set")
     b.button(text="📊 Статистика за месяц", callback_data="stats:month")
     b.adjust(1)
+    return b.as_markup()
+
+def savings_home_kb():
+    b = InlineKeyboardBuilder()
+    b.button(text="➕ Пополнить", callback_data="savings:add")
+    b.button(text="➖ Снять", callback_data="savings:withdraw")
+    b.button(text="📊 Графики и диаграммы", callback_data="savings:charts")
+    b.button(text="📑 Excel по накоплениям", callback_data="savings:excel")
+    b.button(text="🕓 История операций", callback_data="savings:history")
+    b.button(text="🔄 Обновить", callback_data="savings:home")
+    b.adjust(2, 2, 2)
+    return b.as_markup()
+
+def savings_currency_kb(action: str):
+    b = InlineKeyboardBuilder()
+    for cur in CURRENCIES:
+        b.button(text=f"{cur} {CUR_SYMBOLS[cur]}", callback_data=f"savcur:{action}:{cur}")
+    b.button(text="↩️ Назад", callback_data="savings:home")
+    b.adjust(3)
     return b.as_markup()
 
 def initial_balance_skip_kb():
@@ -492,6 +516,134 @@ async def balance_text(user_id: int):
             f"💸 Всего расходов: −{fmt(b['expense'])} {sym}\n\n"
             "Остаток = начальный баланс + доходы − расходы.")
 
+# ---------------------------------------------------------------- накопления
+
+async def fetch_savings(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT id, type, amount, currency, description, created_at
+                                  FROM savings_transactions WHERE user_id=?
+                                  ORDER BY created_at, id""", (user_id,))
+        return await cur.fetchall()
+
+async def get_savings_balances(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""SELECT currency,
+                                         COALESCE(SUM(CASE WHEN type='deposit' THEN amount ELSE 0 END), 0),
+                                         COALESCE(SUM(CASE WHEN type='withdraw' THEN amount ELSE 0 END), 0)
+                                  FROM savings_transactions WHERE user_id=?
+                                  GROUP BY currency ORDER BY currency""", (user_id,))
+        rows = await cur.fetchall()
+    return [{"currency": cur, "deposited": deposited, "withdrawn": withdrawn,
+             "balance": deposited - withdrawn} for cur, deposited, withdrawn in rows]
+
+async def savings_text(user_id: int):
+    balances = await get_savings_balances(user_id)
+    lines = ["🏦 <b>Мои накопления</b>", ""]
+    if balances:
+        for item in balances:
+            cur = item["currency"]
+            sym = CUR_SYMBOLS.get(cur, cur)
+            lines.append(f"<b>{cur}: {fmt(item['balance'])} {sym}</b>")
+            lines.append(f"   Пополнено: {fmt(item['deposited'])} · Снято: {fmt(item['withdrawn'])}")
+    else:
+        lines.append("Пока пусто. Нажми «➕ Пополнить», выбери валюту и введи сумму.")
+    lines.extend(["", "Пополнения и снятия учитываются отдельно и не меняют основной баланс."])
+    return "\n".join(lines)
+
+def parse_savings_entry(text: str):
+    match = re.fullmatch(r"\s*(\d+(?:[.,]\d{1,2})?)(?:\s+(.+?))?\s*", text or "")
+    if not match:
+        return None
+    amount = float(match.group(1).replace(",", "."))
+    if amount <= 0:
+        return None
+    return amount, (match.group(2) or "").strip()[:120]
+
+async def save_savings(user_id: int, action: str, amount: float,
+                       currency: str, description: str):
+    """Возвращает (id операции, новый остаток) или (None, текущий остаток) при нехватке средств."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute("""SELECT COALESCE(SUM(CASE WHEN type='deposit' THEN amount
+                                                                  ELSE -amount END), 0)
+                                  FROM savings_transactions WHERE user_id=? AND currency=?""",
+                               (user_id, currency))
+        balance = (await cur.fetchone())[0]
+        if action == "withdraw" and amount > balance + 1e-9:
+            await db.rollback()
+            return None, balance
+        cur = await db.execute("""INSERT INTO savings_transactions(user_id,type,amount,currency,
+                                                                     description,created_at)
+                                  VALUES(?,?,?,?,?,?)""",
+                               (user_id, action, amount, currency, description,
+                                datetime.now(timezone.utc).isoformat()))
+        savings_id = cur.lastrowid
+        new_balance = balance + amount if action == "deposit" else balance - amount
+        await db.commit()
+    return savings_id, new_balance
+
+async def savings_currency_chart(balances, base: str):
+    values, labels, missing = [], [], set()
+    for item in balances:
+        original = item["balance"]
+        if original <= 0:
+            continue
+        cur = item["currency"]
+        converted, rate = await convert(original, cur, base)
+        if rate is None:
+            missing.add(cur)
+            continue
+        values.append(converted)
+        labels.append(f"{cur}: {fmt(original)} {CUR_SYMBOLS.get(cur, cur)}")
+    if not values or sum(values) <= 0:
+        return None, missing
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.pie(values, labels=labels, autopct="%1.0f%%", startangle=140,
+           textprops={"fontsize": 11})
+    ax.set_title(f"Структура накоплений (эквивалент в {base})", fontsize=14)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", dpi=130)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read(), missing
+
+async def savings_dynamics_chart(rows, tz: ZoneInfo, base: str):
+    converted, missing = [], set()
+    rate_cache = {}
+    for row in rows:
+        cur = row[3]
+        if cur not in rate_cache:
+            _, rate_cache[cur] = await convert(1, cur, base)
+        rate = rate_cache[cur]
+        if rate is None:
+            missing.add(cur)
+            continue
+        converted.append((row[1], row[2] * rate, row[5]))
+    if not converted:
+        return None, missing
+    per_day = {}
+    for action, amount, created in converted:
+        day = datetime.fromisoformat(created).astimezone(tz).date()
+        per_day[day] = per_day.get(day, 0) + (amount if action == "deposit" else -amount)
+    days = sorted(per_day)
+    totals, running = [], 0
+    for day in days:
+        running += per_day[day]
+        totals.append(running)
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.plot(days, totals, color="#2E9D67", marker="o", linewidth=2)
+    ax.fill_between(days, totals, color="#2E9D67", alpha=0.12)
+    ax.axhline(0, color="#777777", linewidth=0.8)
+    ax.set_title(f"Динамика накоплений (эквивалент в {base})")
+    ax.set_ylabel(base)
+    ax.grid(alpha=0.25)
+    fig.autofmt_xdate()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight", dpi=130)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read(), missing
+
 # ---------------------------------------------------------------- Excel
 
 async def build_excel(user_id, start, end, title):
@@ -566,6 +718,67 @@ async def build_excel(user_id, start, end, title):
     buf.seek(0)
     return buf.read(), f"expenses_{title}.xlsx".replace(" ", "_")
 
+async def build_savings_excel(user_id: int):
+    user = await get_user(user_id)
+    tz = ZoneInfo(user[2] or DEFAULT_TZ)
+    rows = await fetch_savings(user_id)
+    balances = await get_savings_balances(user_id)
+    wb = Workbook()
+    head_fill = PatternFill("solid", fgColor="E2F0D9")
+
+    ws = wb.active
+    ws.title = "Операции накоплений"
+    ws.append(["№", "Дата", "Время", "Тип", "Описание", "Сумма", "Валюта",
+               "Остаток после операции"])
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = head_fill
+    running = {}
+    for row in rows:
+        savings_id, action, amount, cur, description, created = row
+        running[cur] = running.get(cur, 0) + (amount if action == "deposit" else -amount)
+        dt = datetime.fromisoformat(created).astimezone(tz)
+        ws.append([savings_id, dt.strftime("%d.%m.%Y"), dt.strftime("%H:%M"),
+                   "Пополнение" if action == "deposit" else "Снятие", description,
+                   round(amount, 2), cur, round(running[cur], 2)])
+    for col, width in zip("ABCDEFGH", [8, 12, 9, 14, 36, 14, 10, 24]):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    ws2 = wb.create_sheet("По валютам")
+    ws2.append(["Валюта", "Всего пополнено", "Всего снято", "Текущий остаток"])
+    for cell in ws2[1]:
+        cell.font = Font(bold=True)
+        cell.fill = head_fill
+    for item in balances:
+        ws2.append([item["currency"], round(item["deposited"], 2),
+                    round(item["withdrawn"], 2), round(item["balance"], 2)])
+    for col, width in zip("ABCD", [12, 20, 18, 20]):
+        ws2.column_dimensions[col].width = width
+
+    ws3 = wb.create_sheet("По месяцам")
+    ws3.append(["Месяц", "Валюта", "Пополнено", "Снято", "Изменение"])
+    for cell in ws3[1]:
+        cell.font = Font(bold=True)
+        cell.fill = head_fill
+    monthly = {}
+    for _, action, amount, cur, _, created in rows:
+        month = datetime.fromisoformat(created).astimezone(tz).strftime("%Y-%m")
+        slot = monthly.setdefault((month, cur), [0.0, 0.0])
+        slot[0 if action == "deposit" else 1] += amount
+    for (month, cur), (deposited, withdrawn) in sorted(monthly.items()):
+        ws3.append([month, cur, round(deposited, 2), round(withdrawn, 2),
+                    round(deposited - withdrawn, 2)])
+    for col, width in zip("ABCDE", [12, 12, 16, 16, 16]):
+        ws3.column_dimensions[col].width = width
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = f"savings_{datetime.now(tz).strftime('%Y-%m-%d')}.xlsx"
+    return buf.read(), filename
+
 # ---------------------------------------------------------------- хендлеры
 
 router = Router()
@@ -580,6 +793,7 @@ class Form(StatesGroup):
     salary_custom = State()
     initial_balance = State()
     quick_income = State()
+    savings_amount = State()
 
 HELP = (
     "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
@@ -587,6 +801,7 @@ HELP = (
     "Голосовые тоже понимаю (если настроен GROQ_API_KEY).\n\n"
     "Кнопки внизу экрана — главное меню.\n\n"
     "💳 /balance — текущий остаток и стартовый баланс\n"
+    "🏦 /savings — накопления: валюты, пополнение, снятие, графики и Excel\n"
     "💰 /income — внести поступление денег\n"
     "📊 /stats — статистика и диаграммы\n"
     "📑 /excel — выгрузка в Excel\n"
@@ -698,6 +913,134 @@ async def cb_balance_set(cq: CallbackQuery, state: FSMContext):
     await cq.message.answer("Введи новый начальный баланс одним числом.\n"
                             "Уже записанные доходы и расходы останутся без изменений.")
     await cq.answer()
+
+# ---------------- накопления
+
+@router.message(Command("savings"))
+@router.message(F.text == "🏦 Накопления")
+async def cmd_savings(m: Message, state: FSMContext):
+    await state.clear()
+    await ensure_user(m.from_user.id, m.from_user.username)
+    await m.answer(await savings_text(m.from_user.id), reply_markup=savings_home_kb())
+
+@router.callback_query(F.data == "savings:home")
+async def cb_savings_home(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cq.message.answer(await savings_text(cq.from_user.id),
+                            reply_markup=savings_home_kb())
+    await cq.answer()
+
+@router.callback_query(F.data.in_({"savings:add", "savings:withdraw"}))
+async def cb_savings_action(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    action = "deposit" if cq.data == "savings:add" else "withdraw"
+    title = "пополнить" if action == "deposit" else "снять"
+    await cq.message.edit_text(f"🏦 В какой валюте хочешь {title} накопления?",
+                               reply_markup=savings_currency_kb(action))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("savcur:"))
+async def cb_savings_currency(cq: CallbackQuery, state: FSMContext):
+    _, action, currency = cq.data.split(":")
+    if action not in ("deposit", "withdraw") or currency not in CURRENCIES:
+        await cq.answer("Неизвестная валюта", show_alert=True)
+        return
+    await state.update_data(savings_action=action, savings_currency=currency)
+    await state.set_state(Form.savings_amount)
+    example = "100 На отпуск" if action == "deposit" else "30 Снял на покупки"
+    verb = "пополнения" if action == "deposit" else "снятия"
+    await cq.message.edit_text(
+        f"🏦 Валюта: <b>{currency}</b>.\nВведи сумму {verb} и, если хочешь, комментарий.\n"
+        f"Например: <code>{example}</code>")
+    await cq.answer()
+
+@router.message(Form.savings_amount)
+async def on_savings_amount(m: Message, state: FSMContext):
+    data = await state.get_data()
+    parsed = parse_savings_entry(m.text)
+    if not parsed:
+        await m.answer("Введи положительную сумму, например: <code>100</code> "
+                       "или <code>100,50 На отпуск</code>.")
+        return
+    action = data.get("savings_action")
+    currency = data.get("savings_currency")
+    if action not in ("deposit", "withdraw") or currency not in CURRENCIES:
+        await state.clear()
+        await m.answer("Не удалось восстановить операцию. Открой «🏦 Накопления» и попробуй ещё раз.")
+        return
+    amount, description = parsed
+    description = description or ("Пополнение" if action == "deposit" else "Снятие")
+    savings_id, balance = await save_savings(m.from_user.id, action, amount,
+                                             currency, description)
+    sym = CUR_SYMBOLS.get(currency, currency)
+    if savings_id is None:
+        await m.answer(f"Недостаточно накоплений в {currency}: доступно "
+                       f"<b>{fmt(balance)} {sym}</b>.\nВведи меньшую сумму или вернись через /savings.")
+        return
+    await state.clear()
+    if action == "deposit":
+        text = f"✅ Накопления пополнены на <b>{fmt(amount)} {sym}</b>"
+    else:
+        text = f"✅ Снято с накоплений <b>{fmt(amount)} {sym}</b>"
+    await m.answer(f"{text}\n📝 {description}\n🏦 Остаток в {currency}: "
+                   f"<b>{fmt(balance)} {sym}</b>", reply_markup=savings_home_kb())
+
+@router.callback_query(F.data == "savings:history")
+async def cb_savings_history(cq: CallbackQuery):
+    rows = await fetch_savings(cq.from_user.id)
+    if not rows:
+        await cq.answer("Операций с накоплениями пока нет", show_alert=True)
+        return
+    user = await get_user(cq.from_user.id)
+    tz = ZoneInfo((user[2] if user else None) or DEFAULT_TZ)
+    lines = ["🕓 <b>Последние операции с накоплениями</b>", ""]
+    for _, action, amount, cur, description, created in reversed(rows[-10:]):
+        dt = datetime.fromisoformat(created).astimezone(tz).strftime("%d.%m.%Y %H:%M")
+        sign = "+" if action == "deposit" else "−"
+        lines.append(f"{dt} · {description}\n{sign}{fmt(amount)} {CUR_SYMBOLS.get(cur, cur)} ({cur})")
+    await cq.message.answer("\n".join(lines), reply_markup=savings_home_kb())
+    await cq.answer()
+
+@router.callback_query(F.data == "savings:charts")
+async def cb_savings_charts(cq: CallbackQuery):
+    user = await get_user(cq.from_user.id)
+    if not user or not user[1]:
+        await cq.answer("Сначала выбери основную валюту через /currency", show_alert=True)
+        return
+    rows = await fetch_savings(cq.from_user.id)
+    if not rows:
+        await cq.answer("Сначала добавь хотя бы одно пополнение", show_alert=True)
+        return
+    await cq.answer("Готовлю графики…")
+    base, tz = user[1], ZoneInfo(user[2] or DEFAULT_TZ)
+    balances = await get_savings_balances(cq.from_user.id)
+    pie, missing_pie = await savings_currency_chart(balances, base)
+    dynamics, missing_dynamics = await savings_dynamics_chart(rows, tz, base)
+    await cq.message.answer(
+        f"📊 <b>Накопления: графики</b>\nДля совмещения валют использован эквивалент в {base} "
+        "по текущим курсам. Точные суммы по каждой валюте указаны в разделе «🏦 Накопления».")
+    if pie:
+        await cq.message.answer_photo(BufferedInputFile(pie, "savings_currencies.png"),
+                                      caption="Распределение текущих накоплений по валютам")
+    if dynamics:
+        await cq.message.answer_photo(BufferedInputFile(dynamics, "savings_dynamics.png"),
+                                      caption="Изменение суммы накоплений с учётом пополнений и снятий")
+    missing = missing_pie | missing_dynamics
+    if missing:
+        await cq.message.answer("Не удалось получить курс для: " + ", ".join(sorted(missing)) +
+                                ". Эти валюты не включены в диаграммы, но их остатки сохранены.")
+    await cq.message.answer(await savings_text(cq.from_user.id), reply_markup=savings_home_kb())
+
+@router.callback_query(F.data == "savings:excel")
+async def cb_savings_excel(cq: CallbackQuery):
+    if not await fetch_savings(cq.from_user.id):
+        await cq.answer("Операций с накоплениями пока нет", show_alert=True)
+        return
+    await cq.answer("Готовлю Excel…")
+    data, filename = await build_savings_excel(cq.from_user.id)
+    await cq.message.answer_document(
+        BufferedInputFile(data, filename),
+        caption="📑 Накопления за всё время. Листы: Операции накоплений, По валютам, По месяцам.")
 
 # ---------------- добавление операции
 
