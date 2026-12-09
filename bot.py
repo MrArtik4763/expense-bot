@@ -88,7 +88,8 @@ async def init_db():
         """)
         for col, ddl in [("digest", "INTEGER DEFAULT 0"), ("digest_last", "TEXT"),
                          ("salary_amount", "REAL"), ("salary_day", "INTEGER"),
-                         ("salary_last", "TEXT"), ("report_last", "TEXT")]:
+                         ("salary_last", "TEXT"), ("report_last", "TEXT"),
+                         ("initial_balance", "REAL")]:
             try:
                 await db.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
             except Exception:
@@ -97,7 +98,7 @@ async def init_db():
 
 async def get_user(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT user_id, base_currency, tz FROM users WHERE user_id=?", (user_id,))
+        cur = await db.execute("SELECT user_id, base_currency, tz, initial_balance FROM users WHERE user_id=?", (user_id,))
         return await cur.fetchone()
 
 async def ensure_user(user_id: int, username: str):
@@ -194,7 +195,7 @@ def parse_operation(text: str, base_currency: str):
                 desc = re.sub(rf"\b{re.escape(h)}\w*", " ", desc)
     desc = re.sub(r"\b(руб\w*|рублей|рубля|бр)\b", " ", desc)
     desc = re.sub(r"\s+", " ", desc).strip(" -–—")
-    desc = desc.capitalize() if desc else "Без описания"
+    desc = desc.capitalize() if desc else ("Поступление" if is_income else "Без описания")
     return {"type": "income" if is_income else "expense",
             "amount": amount, "currency": currency, "description": desc}
 
@@ -241,8 +242,9 @@ async def groq_categorize(description: str, cats):
 def main_menu_kb():
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="➕ Трата"), KeyboardButton(text="💰 Доход")],
-        [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="📑 Excel")],
-        [KeyboardButton(text="🎯 Бюджеты"), KeyboardButton(text="⚙️ Ещё")],
+        [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
+        [KeyboardButton(text="📑 Excel"), KeyboardButton(text="🎯 Бюджеты")],
+        [KeyboardButton(text="⚙️ Ещё")],
     ], resize_keyboard=True)
 
 def extra_kb(digest_on: bool):
@@ -253,6 +255,18 @@ def extra_kb(digest_on: bool):
     b.button(text="💱 Сменить валюту", callback_data="more:currency")
     b.adjust(1)
     return b.as_markup()
+
+def balance_kb():
+    b = InlineKeyboardBuilder()
+    b.button(text="💰 Внести поступление", callback_data="income:add")
+    b.button(text="✏️ Изменить начальный баланс", callback_data="balance:set")
+    b.button(text="📊 Статистика за месяц", callback_data="stats:month")
+    b.adjust(1)
+    return b.as_markup()
+
+def initial_balance_skip_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Пропустить, начать с 0", callback_data="balance:skip")]])
 
 def stats_nav_kb(code: str):
     b = InlineKeyboardBuilder()
@@ -421,6 +435,32 @@ def daily_chart(rows, tz):
     buf.seek(0)
     return buf.read()
 
+# ---------------------------------------------------------------- текущий баланс
+
+async def get_balance(user_id: int):
+    """Стартовая сумма + все доходы - все расходы, в основной валюте."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT base_currency, COALESCE(initial_balance, 0) FROM users WHERE user_id=?",
+                               (user_id,))
+        row = await cur.fetchone()
+        base, initial = row if row else (None, 0)
+        cur = await db.execute("""SELECT type, COALESCE(SUM(amount_base), 0)
+                                  FROM transactions WHERE user_id=? GROUP BY type""", (user_id,))
+        totals = dict(await cur.fetchall())
+    income = totals.get("income", 0)
+    expense = totals.get("expense", 0)
+    return {"base": base, "initial": initial, "income": income,
+            "expense": expense, "current": initial + income - expense}
+
+async def balance_text(user_id: int):
+    b = await get_balance(user_id)
+    sym = CUR_SYMBOLS.get(b["base"], b["base"] or "")
+    return (f"💳 <b>Сейчас у тебя: {fmt(b['current'])} {sym}</b>\n\n"
+            f"🏁 Начальный баланс: {fmt(b['initial'])} {sym}\n"
+            f"💰 Всего поступлений: +{fmt(b['income'])} {sym}\n"
+            f"💸 Всего расходов: −{fmt(b['expense'])} {sym}\n\n"
+            "Остаток = начальный баланс + доходы − расходы.")
+
 # ---------------------------------------------------------------- Excel
 
 async def build_excel(user_id, start, end, title):
@@ -477,6 +517,19 @@ async def build_excel(user_id, start, end, title):
     for col in "ABCD":
         ws3.column_dimensions[col].width = 14
 
+    balance = await get_balance(user_id)
+    ws4 = wb.create_sheet("Баланс")
+    ws4.append(["Показатель", f"Сумма в {base}"])
+    for c in ws4[1]:
+        c.font = Font(bold=True)
+        c.fill = head_fill
+    ws4.append(["Начальный баланс", round(balance["initial"], 2)])
+    ws4.append(["Все поступления", round(balance["income"], 2)])
+    ws4.append(["Все расходы", round(balance["expense"], 2)])
+    ws4.append(["Текущий остаток", round(balance["current"], 2)])
+    ws4.column_dimensions["A"].width = 28
+    ws4.column_dimensions["B"].width = 18
+
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -494,12 +547,16 @@ class Form(StatesGroup):
     salary_amount = State()
     salary_day = State()
     salary_custom = State()
+    initial_balance = State()
+    quick_income = State()
 
 HELP = (
     "💵 <b>Просто напиши трату</b>: «кофе 5,50», «заправка 60», «такси 12$».\n"
-    "Доход — с плюсом или словом: «+2000 зарплата».\n"
+    "Доход — кнопкой «💰 Доход» или сообщением: «+2000 зарплата».\n"
     "Голосовые тоже понимаю (если настроен GROQ_API_KEY).\n\n"
     "Кнопки внизу экрана — главное меню.\n\n"
+    "💳 /balance — текущий остаток и стартовый баланс\n"
+    "💰 /income — внести поступление денег\n"
     "📊 /stats — статистика и диаграммы\n"
     "📑 /excel — выгрузка в Excel\n"
     "🕓 /last — последние операции (изменить/удалить)\n"
@@ -512,14 +569,23 @@ HELP = (
     "💱 /currency — сменить валюту\n"
     "❓ /help — эта справка")
 
+async def ask_initial_balance(m: Message):
+    await m.answer("Сколько денег у тебя сейчас? 💵\n\n"
+                   "Введи общую сумму одним числом, например: <b>350</b> или <b>1250,50</b>.\n"
+                   "Это будет начальный баланс. Дальше я сам буду прибавлять доходы и вычитать траты.",
+                   reply_markup=initial_balance_skip_kb())
+
 @router.message(CommandStart())
-async def cmd_start(m: Message):
+async def cmd_start(m: Message, state: FSMContext):
     await ensure_user(m.from_user.id, m.from_user.username)
     user = await get_user(m.from_user.id)
     if not user[1]:
-        await m.answer("Привет! Я буду вести твои расходы 💸\n\nСначала выбери основную валюту — "
+        await m.answer("Привет! Я буду вести твои расходы и доходы 💸\n\nСначала выбери основную валюту — "
                        "я её запомню, сменить можно в любой момент командой /currency.",
                        reply_markup=currency_kb())
+    elif user[3] is None:
+        await state.set_state(Form.initial_balance)
+        await ask_initial_balance(m)
     else:
         await m.answer(f"С возвращением! Валюта: <b>{user[1]}</b>.\n\n{HELP}",
                        reply_markup=main_menu_kb())
@@ -538,11 +604,68 @@ async def cmd_currency(m: Message):
     await m.answer("Выбери основную валюту:", reply_markup=currency_kb())
 
 @router.callback_query(F.data.startswith("cur:"))
-async def cb_currency(cq: CallbackQuery):
+async def cb_currency(cq: CallbackQuery, state: FSMContext):
     cur = cq.data.split(":")[1]
     await set_currency(cq.from_user.id, cur)
     await cq.message.edit_text(f"Готово! Основная валюта: <b>{cur} {CUR_SYMBOLS[cur]}</b> ✅")
+    user = await get_user(cq.from_user.id)
+    if user[3] is None:
+        await state.set_state(Form.initial_balance)
+        await ask_initial_balance(cq.message)
+    else:
+        await cq.message.answer(HELP, reply_markup=main_menu_kb())
+    await cq.answer()
+
+# ---------------- начальный и текущий баланс
+
+@router.message(Form.initial_balance)
+async def on_initial_balance(m: Message, state: FSMContext):
+    try:
+        amount = float(m.text.strip().replace(",", "."))
+        if amount < 0:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await m.answer("Введи сумму одним числом, например 350 или 1250,50. Можно ввести 0.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET initial_balance=? WHERE user_id=?",
+                         (amount, m.from_user.id))
+        await db.commit()
+    await state.clear()
+    await m.answer(f"✅ Начальный баланс сохранён: <b>{fmt(amount)}</b>.\n"
+                   "Теперь вноси траты и поступления — остаток будет считаться автоматически.",
+                   reply_markup=main_menu_kb())
+    await m.answer(await balance_text(m.from_user.id), reply_markup=balance_kb())
+
+@router.callback_query(F.data == "balance:skip")
+async def cb_balance_skip(cq: CallbackQuery, state: FSMContext):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET initial_balance=0 WHERE user_id=?", (cq.from_user.id,))
+        await db.commit()
+    await state.clear()
+    await cq.message.edit_text("Начальный баланс установлен: 0. Его можно изменить в разделе «💳 Баланс».")
     await cq.message.answer(HELP, reply_markup=main_menu_kb())
+    await cq.answer()
+
+@router.message(Command("balance"))
+@router.message(F.text == "💳 Баланс")
+async def menu_balance(m: Message, state: FSMContext):
+    await ensure_user(m.from_user.id, m.from_user.username)
+    user = await get_user(m.from_user.id)
+    if not user[1]:
+        await m.answer("Сначала выбери основную валюту:", reply_markup=currency_kb())
+        return
+    if user[3] is None:
+        await state.set_state(Form.initial_balance)
+        await ask_initial_balance(m)
+        return
+    await m.answer(await balance_text(m.from_user.id), reply_markup=balance_kb())
+
+@router.callback_query(F.data == "balance:set")
+async def cb_balance_set(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.initial_balance)
+    await cq.message.answer("Введи новый начальный баланс одним числом.\n"
+                            "Уже записанные доходы и расходы останутся без изменений.")
     await cq.answer()
 
 # ---------------- добавление операции
@@ -620,7 +743,9 @@ async def handle_operation(m: Message, text: str, source="text"):
     elif rate is None and op["currency"] != user[1]:
         line += " (курс недоступен, записал без конвертации)"
     icon = "💰 Доход" if op["type"] == "income" else "💸 Трата"
-    await m.answer(f"{icon}: <b>{line}</b>\n{cat[2]} {cat[1]}\n📝 {op['description']}",
+    balance = await get_balance(m.from_user.id)
+    await m.answer(f"{icon}: <b>{line}</b>\n{cat[2]} {cat[1]}\n📝 {op['description']}\n"
+                   f"💳 Остаток: <b>{fmt(balance['current'])} {base_sym}</b>",
                    reply_markup=confirm_kb(tx_id))
     if op["type"] == "expense":
         await check_budget(m, m.from_user.id, cat_id)
@@ -631,10 +756,27 @@ async def handle_operation(m: Message, text: str, source="text"):
 async def menu_expense(m: Message):
     await m.answer("Напиши трату сообщением, например:\n«кофе 5,50» · «продукты 34» · «такси 12$»\n\nИли продиктуй голосовое 🎙")
 
+@router.message(Command("income"))
 @router.message(F.text == "💰 Доход")
-async def menu_income(m: Message):
-    await m.answer("Напиши доход с плюсом: «+2000 зарплата», «+50 кэшбэк».\n\n"
-                   "А через /salary я буду сам спрашивать про зарплату каждый месяц 💼")
+async def menu_income(m: Message, state: FSMContext):
+    await state.set_state(Form.quick_income)
+    await m.answer("💰 <b>Что поступило?</b>\n\n"
+                   "Напиши сумму и источник, например:\n"
+                   "«2000 зарплата» · «50 кэшбэк» · «300 вернули долг»\n\n"
+                   "Можно ввести просто сумму — запишу как «Поступление». Плюс ставить не нужно.")
+
+@router.message(Form.quick_income)
+async def on_quick_income(m: Message, state: FSMContext):
+    await state.clear()
+    text = m.text.strip()
+    await handle_operation(m, "+" + text.lstrip("+"), source="text")
+
+@router.callback_query(F.data == "income:add")
+async def cb_income_add(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(Form.quick_income)
+    await cq.message.answer("💰 Введи сумму и источник поступления, например: «2000 зарплата».\n"
+                            "Плюс ставить не нужно.")
+    await cq.answer()
 
 @router.message(F.text == "📊 Статистика")
 async def menu_stats(m: Message):
@@ -994,7 +1136,7 @@ async def cb_excel(cq: CallbackQuery):
     await cq.answer("Готовлю файл…")
     data, filename = await build_excel(cq.from_user.id, start, end, title)
     await cq.message.answer_document(BufferedInputFile(data, filename),
-                                     caption=f"📑 Выгрузка: {title}. Листы: Операции, Сводка по категориям, По месяцам.")
+                                     caption=f"📑 Выгрузка: {title}. Листы: Операции, Сводка по категориям, По месяцам, Баланс.")
 
 # ---------------- категории
 
