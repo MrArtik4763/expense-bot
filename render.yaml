@@ -10,6 +10,14 @@ services:
         sync: false
       - key: WEBHOOK_URL
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: REQUIRE_POSTGRES
+        value: "true"
+      - key: YANDEX_API_KEY
+        sync: false
+      - key: YANDEX_FOLDER_ID
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: BACKUP_CHAT_ID

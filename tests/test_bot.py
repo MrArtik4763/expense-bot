@@ -1,0 +1,190 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import bot
+
+
+class FakeSentMessage:
+    async def delete(self):
+        return None
+
+
+class FakeMessage:
+    def __init__(self, uid=101):
+        self.from_user = SimpleNamespace(id=uid)
+        self.answers = []
+
+    async def answer(self, text, **kwargs):
+        self.answers.append((text, kwargs))
+        return FakeSentMessage()
+
+
+class ExpenseParserTests(unittest.TestCase):
+    def test_user_example_is_three_positions(self):
+        items, errors = bot.parse_expense_batch("Кола 5\nпицца 10\nшорты 89")
+        self.assertEqual(errors, [])
+        self.assertEqual([item["description"] for item in items], ["Кола", "пицца", "шорты"])
+        self.assertEqual([item["amount"] for item in items], [5.0, 10.0, 89.0])
+
+    def test_decimals_blank_lines_and_duplicates(self):
+        items, errors = bot.parse_expense_batch("кофе 5,50\r\n\r\ncoffee 2.25\r\nкофе 5,50")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0]["amount"], 5.5)
+        self.assertEqual(items[1]["amount"], 2.25)
+
+    def test_number_in_description_and_last_amount(self):
+        items, errors = bot.parse_expense_batch("iPhone 15 чехол 100")
+        self.assertEqual(errors, [])
+        self.assertEqual(items[0]["description"], "iPhone 15 чехол")
+        self.assertEqual(items[0]["amount"], 100)
+
+    def test_invalid_line_is_reported_with_number(self):
+        items, errors = bot.parse_expense_batch("Кола 5\nпицца\nшорты 89")
+        self.assertEqual(items, [{"description": "Кола", "amount": 5.0, "line": 1},
+                                 {"description": "шорты", "amount": 89.0, "line": 3}])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Строка 2", errors[0])
+
+    def test_batch_limit(self):
+        items, errors = bot.parse_expense_batch("\n".join(f"Товар {i}" for i in range(1, 22)))
+        self.assertEqual(items, [])
+        self.assertIn("не больше 20", errors[0])
+
+    def test_page_boundaries(self):
+        rows = list(range(13))
+        visible, page, pages = bot.page_parts(rows, 1)
+        self.assertEqual((visible, page, pages), (rows[6:12], 1, 3))
+        visible, page, pages = bot.page_parts(rows, 99)
+        self.assertEqual((visible, page, pages), ([12], 2, 3))
+
+    def test_recurring_dates_handle_month_and_leap_year(self):
+        self.assertEqual(bot.next_recurring_date("2026-01-31", "month"), "2026-02-28")
+        self.assertEqual(bot.next_recurring_date("2024-02-29", "year"), "2025-02-28")
+
+    def test_router_can_be_built(self):
+        self.assertIsNotNone(bot.build_router())
+
+
+class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.old_path = bot.DB_PATH
+        self.old_postgres = bot.USE_POSTGRES
+        bot.DB_PATH = os.path.join(self.tempdir.name, "expenses.db")
+        bot.USE_POSTGRES = False
+        await bot.init_db()
+
+    async def asyncTearDown(self):
+        bot.DB_PATH = self.old_path
+        bot.USE_POSTGRES = self.old_postgres
+        self.tempdir.cleanup()
+
+    async def test_example_creates_exactly_three_transactions(self):
+        message = FakeMessage()
+        with patch.object(bot, "ai_category", new=AsyncMock(
+                side_effect=lambda text, categories, typ: bot.heuristic_category(
+                    text, [c["name"] for c in categories], typ))):
+            await bot.process_expense_input(message, "Кола 5\nпицца 10\nшорты 89")
+        async with bot.db_connect() as db:
+            cur = await db.execute(
+                "SELECT amount,description FROM transactions WHERE user_id=? ORDER BY id", (101,))
+            rows = await cur.fetchall()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row[0] for row in rows], [5, 10, 89])
+        self.assertEqual(sum(row[0] for row in rows), 104)
+        self.assertEqual([row[1] for row in rows], ["Кола", "пицца", "шорты"])
+        self.assertIn("Добавлено расходов: 3", message.answers[-1][0])
+
+    async def test_invalid_batch_saves_nothing(self):
+        message = FakeMessage()
+        await bot.process_expense_input(message, "Кола 5\nпицца\nшорты 89")
+        async with bot.db_connect() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM transactions WHERE user_id=?", (101,))
+            count = (await cur.fetchone())[0]
+        self.assertEqual(count, 0)
+        self.assertIn("Ничего не сохранено", message.answers[-1][0])
+
+    async def test_saved_data_survives_new_process(self):
+        await bot.ensure_user(101)
+        categories = await bot.get_categories(101)
+        txid = await bot.save_transaction(101, 89, "BYN", categories[0]["id"], "шорты")
+        self.assertIsNotNone(txid)
+        code = (
+            "import sqlite3,sys; "
+            "con=sqlite3.connect(sys.argv[1]); "
+            "row=con.execute('SELECT amount,description FROM transactions WHERE user_id=101').fetchone(); "
+            "assert row == (89.0, 'шорты'), row; "
+            "con.close()"
+        )
+        result = await __import__("asyncio").to_thread(
+            subprocess.run, [sys.executable, "-c", code, bot.DB_PATH],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        await bot.init_db()
+        self.assertIsNotNone(await bot.tx_full(101, txid))
+
+    async def test_new_category_keeps_operation_in_state(self):
+        message = FakeMessage()
+        state = SimpleNamespace(set_state=AsyncMock(), update_data=AsyncMock())
+        with patch.object(bot, "ai_category", new=AsyncMock(return_value="Новая категория")), \
+             patch.object(bot, "ai_description", new=AsyncMock(return_value="Покупка")):
+            await bot.process_operation(message, "покупка 12", "expense", state)
+        state.update_data.assert_awaited_once_with(
+            amount=12, currency="BYN", description="Покупка", typ="expense")
+        async with bot.db_connect() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM transactions WHERE user_id=?", (101,))
+            self.assertEqual((await cur.fetchone())[0], 0)
+
+    async def test_salary_uses_second_number_as_amount(self):
+        await bot.ensure_user(101)
+        message = FakeMessage()
+        message.text = "25 2500"
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={"salary": True}), clear=AsyncMock())
+        await bot.recur_text(message, state)
+        user = await bot.get_user(101)
+        self.assertEqual(user["salary_day"], 25)
+        self.assertEqual(user["salary_amount"], 2500)
+
+    async def test_recurring_is_saved_only_once(self):
+        await bot.ensure_user(101)
+        categories = await bot.get_categories(101)
+        async with bot.db_connect() as db:
+            cur = await db.execute("""INSERT INTO recurring
+                (user_id,amount,currency,category_id,description,period,next_date)
+                VALUES(?,?,?,?,?,?,?)""",
+                (101, 30, "BYN", categories[0]["id"], "интернет", "day", bot.today()))
+            rid = cur.lastrowid
+            await db.commit()
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        await bot.process_recurring(telegram)
+        await bot.process_recurring(telegram)
+        async with bot.db_connect() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM transactions WHERE user_id=?", (101,))
+            self.assertEqual((await cur.fetchone())[0], 1)
+            cur = await db.execute("SELECT next_date FROM recurring WHERE id=?", (rid,))
+            self.assertNotEqual((await cur.fetchone())[0], bot.today())
+        telegram.send_message.assert_awaited_once()
+
+    async def test_legacy_savings_without_goal_can_be_undone(self):
+        async with bot.db_connect() as db:
+            cur = await db.execute("""INSERT INTO savings_transactions
+                (user_id,amount,currency,kind,note,created_at,goal_id)
+                VALUES(?,?,?,?,?,?,NULL)""", (101, 10, "BYN", "add", "Старое", bot.now()))
+            txid = cur.lastrowid
+            await db.commit()
+        message = FakeMessage()
+        await bot.undo_savings_id(message, txid)
+        async with bot.db_connect() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM savings_transactions WHERE id=?", (txid,))
+            self.assertEqual((await cur.fetchone())[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
