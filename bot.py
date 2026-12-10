@@ -20,6 +20,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (Message, ReplyKeyboardMarkup, KeyboardButton,
                            InlineKeyboardButton, BufferedInputFile, CallbackQuery,
                            FSInputFile, Update, BotCommand)
@@ -1067,8 +1068,10 @@ async def stats_text(uid, start, title):
             daily[created[:10]] += converted
         else:
             income[cur] += amount
-    total_exp = sum(await convert_safe(v, c, base) for c, v in expenses.items())
-    total_inc = sum(await convert_safe(v, c, base) for c, v in income.items())
+    total_exp = sum(await asyncio.gather(
+        *(convert_safe(v, c, base) for c, v in expenses.items())))
+    total_inc = sum(await asyncio.gather(
+        *(convert_safe(v, c, base) for c, v in income.items())))
     text = f"📊 <b>{title}</b>\n\n"
     text += f"💸 Расходы: <b>{fmt(total_exp, base)}</b>\n"
     text += f"💰 Доходы: <b>{fmt(total_inc, base)}</b>\n"
@@ -1907,10 +1910,20 @@ async def cmd_backup(m: Message):
 
 # ---------------- Callbacks ----------------
 
+async def answer_callback(c):
+    """Не прерывает обработку кнопки, если сервер проснулся позже срока Telegram."""
+    try:
+        await c.answer()
+    except TelegramBadRequest as e:
+        if "query is too old" not in str(e) and "query ID is invalid" not in str(e):
+            raise
+        log.warning("Callback уже устарел, продолжаю выполнение: %s", c.data)
+
+
 async def callback_handler(c: CallbackQuery, state: FSMContext):
     data = c.data
     uid = c.from_user.id
-    await c.answer()
+    await answer_callback(c)
     if data == "noop":
         return
     if data == "cancel_fsm":
@@ -1946,6 +1959,7 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         return await savings_excel(c.message, uid)
     if data.startswith("curr_"):
         currency = data.split("_")[1]
+        await ensure_user(uid)
         async with db_connect() as db:
             cur = await db.execute("SELECT initial_balance FROM users WHERE user_id=?", (uid,))
             row = await cur.fetchone()
@@ -1999,6 +2013,14 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         return await undo_savings_id(c.message, int(data.split("_")[1]), uid)
     if data.startswith("stats_"):
         action = data.split("_")[1]
+        if action != "search" and not await get_user(uid):
+            kb = InlineKeyboardBuilder()
+            for currency in CURRENCIES:
+                kb.button(text=currency, callback_data=f"curr_{currency}")
+            kb.adjust(3)
+            return await c.message.answer(
+                "После сброса нужно заново настроить бота. Выбери основную валюту:",
+                reply_markup=kb.as_markup())
         if action == "day":
             return await c.message.answer(await stats_text(uid, today(), "Сегодня"))
         if action == "week":
