@@ -124,6 +124,11 @@ def parse_amount(text):
     return float(m.group().replace(",", ".")) if m else None
 
 
+def normalize_voice_amount(text):
+    """Превращает распознанное на слух «3 75» в конце фразы в «3,75»."""
+    return re.sub(r"(\d+)\s+(\d{2})\s*$", r"\1,\2", text.strip())
+
+
 def strip_amount(text):
     return re.sub(r"\d+(?:[.,]\d{1,2})?", "", text.replace(" ", ""), count=1).strip(" +-—₽$€")
 
@@ -2230,10 +2235,11 @@ async def voice_handler(m: Message, state: FSMContext):
         return await m.answer(error)
     await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
     await state.clear()
+    operation_text = normalize_voice_amount(text)
     if typ == "income":
-        await process_operation(m, text, typ, state)
+        await process_operation(m, operation_text, typ, state)
     else:
-        await process_expense_input(m, text, state)
+        await process_expense_input(m, operation_text, state)
 
 
 async def text_handler(m: Message, state: FSMContext):
