@@ -18,10 +18,36 @@ class FakeMessage:
     def __init__(self, uid=101):
         self.from_user = SimpleNamespace(id=uid)
         self.answers = []
+        self.documents = []
+        self.edits = []
 
     async def answer(self, text, **kwargs):
         self.answers.append((text, kwargs))
         return FakeSentMessage()
+
+    async def answer_document(self, document, **kwargs):
+        self.documents.append((document, kwargs))
+        return FakeSentMessage()
+
+    async def edit_text(self, text, **kwargs):
+        self.edits.append((text, kwargs))
+        return FakeSentMessage()
+
+
+class FakeCallback:
+    def __init__(self, data, answer_error=None):
+        self.data = data
+        self.from_user = SimpleNamespace(id=101)
+        self.message = FakeMessage()
+        self.answer = AsyncMock(side_effect=answer_error)
+
+
+class FakeState:
+    def __init__(self):
+        self.clear = AsyncMock()
+        self.set_state = AsyncMock()
+        self.update_data = AsyncMock()
+        self.get_data = AsyncMock(return_value={})
 
 
 class ExpenseParserTests(unittest.TestCase):
@@ -205,6 +231,43 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         async with bot.db_connect() as db:
             cur = await db.execute("SELECT COUNT(*) FROM savings_transactions WHERE id=?", (txid,))
             self.assertEqual((await cur.fetchone())[0], 0)
+
+    async def test_expired_callback_still_returns_report(self):
+        await bot.ensure_user(101)
+        error = bot.TelegramBadRequest(
+            method="answerCallbackQuery",
+            message="Bad Request: query is too old and response timeout expired or query ID is invalid")
+        callback = FakeCallback("stats_day", answer_error=error)
+        await bot.callback_handler(callback, FakeState())
+        callback.answer.assert_awaited_once()
+        self.assertIn("Сегодня", callback.message.answers[-1][0])
+
+    async def test_every_stats_button_works_with_empty_history(self):
+        await bot.ensure_user(101)
+        actions = ["day", "week", "month", "compare", "top", "charts", "search", "excel"]
+        for action in actions:
+            with self.subTest(action=action):
+                callback = FakeCallback(f"stats_{action}")
+                await bot.callback_handler(callback, FakeState())
+                self.assertTrue(callback.message.answers or callback.message.documents)
+                if action == "excel":
+                    self.assertEqual(len(callback.message.documents), 1)
+
+    async def test_old_stats_menu_restarts_onboarding_after_reset(self):
+        self.assertIsNone(await bot.get_user(101))
+        callback = FakeCallback("stats_day")
+        state = FakeState()
+        await bot.callback_handler(callback, state)
+        self.assertIn("Выбери основную валюту", callback.message.answers[-1][0])
+        self.assertIsNone(await bot.get_user(101))
+
+        callback = FakeCallback("curr_BYN")
+        await bot.callback_handler(callback, state)
+        user = await bot.get_user(101)
+        self.assertIsNotNone(user)
+        self.assertEqual(user["currency"], "BYN")
+        state.set_state.assert_awaited_once_with(bot.OnboardState.balance)
+        self.assertIn("начальный баланс", callback.message.answers[-1][0])
 
 
 if __name__ == "__main__":
