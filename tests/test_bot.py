@@ -56,6 +56,16 @@ class ExpenseParserTests(unittest.TestCase):
         self.assertEqual(items, [])
         self.assertIn("не больше 20", errors[0])
 
+    def test_voice_amount_with_kopecks(self):
+        normalized = bot.normalize_voice_amount("Читос 3 75")
+        self.assertEqual(normalized, "Читос 3,75")
+        self.assertEqual(bot.parse_amount(normalized), 3.75)
+
+    def test_voice_amount_keeps_integers_and_decimals(self):
+        self.assertEqual(bot.normalize_voice_amount("Кола 5"), "Кола 5")
+        self.assertEqual(bot.normalize_voice_amount("кофе 5,50"), "кофе 5,50")
+        self.assertEqual(bot.normalize_voice_amount("зарплата 2500"), "зарплата 2500")
+
     def test_page_boundaries(self):
         rows = list(range(13))
         visible, page, pages = bot.page_parts(rows, 1)
@@ -100,6 +110,17 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(row[0] for row in rows), 104)
         self.assertEqual([row[1] for row in rows], ["Кола", "пицца", "шорты"])
         self.assertIn("Добавлено расходов: 3", message.answers[-1][0])
+
+    async def test_voice_handler_passes_normalized_amount(self):
+        message = FakeMessage()
+        message.bot = SimpleNamespace()
+        message.voice = SimpleNamespace(file_id="voice")
+        state = SimpleNamespace(get_state=AsyncMock(return_value=None), clear=AsyncMock())
+        process = AsyncMock()
+        with patch.object(bot, "transcribe_voice", new=AsyncMock(return_value=("Читос 3 75", None))), \
+             patch.object(bot, "process_expense_input", new=process):
+            await bot.voice_handler(message, state)
+        process.assert_awaited_once_with(message, "Читос 3,75", state)
 
     async def test_invalid_batch_saves_nothing(self):
         message = FakeMessage()
