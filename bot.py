@@ -4,6 +4,8 @@ import io
 import ssl
 import csv
 import json
+import html
+from calendar import monthrange
 import asyncio
 import logging
 import aiosqlite
@@ -15,12 +17,12 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram import Bot, Dispatcher, F, BaseMiddleware, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (Message, ReplyKeyboardMarkup, KeyboardButton,
                            InlineKeyboardButton, BufferedInputFile, CallbackQuery,
-                           FSInputFile, Update)
+                           FSInputFile, Update, BotCommand)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -35,14 +37,19 @@ YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "")
 YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "")
 YANDEX_MODEL = os.getenv("YANDEX_MODEL", "aliceai-llm-flash")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-GROQ_TRANSCRIPTION_MODEL = os.getenv("GROQ_TRANSCRIPTION_MODEL", "whisper-large-v3")
-DB_PATH = os.getenv("DATABASE_PATH", "expenses.db")
+GROQ_TRANSCRIPTION_MODEL = os.getenv(
+    "GROQ_TRANSCRIPTION_MODEL", os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3"))
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "expenses.db")
+DB_PATH = os.getenv("DATABASE_PATH", DEFAULT_DB_PATH)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USE_POSTGRES = bool(DATABASE_URL)
+REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "").lower() in {"1", "true", "yes"}
 BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 PORT = int(os.getenv("PORT", 10000))
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+PAGE_SIZE = 6
+MAX_BATCH_ITEMS = 20
 
 CURRENCIES = ["BYN", "RUB", "USD", "EUR", "PLN", "UAH"]
 SYMBOLS = {"BYN": "Br", "RUB": "₽", "USD": "$", "EUR": "€", "PLN": "zł", "UAH": "₴"}
@@ -68,11 +75,10 @@ FX_CACHE = {}
 MAIN_KB = ReplyKeyboardMarkup(keyboard=[
     [KeyboardButton(text="💸 Расход"), KeyboardButton(text="💰 Доход")],
     [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
-    [KeyboardButton(text="🏦 Накопления"), KeyboardButton(text="🎯 Бюджеты")],
-    [KeyboardButton(text="🔁 Регулярные"), KeyboardButton(text="📥 Excel")],
-    [KeyboardButton(text="🔔 Напоминания"), KeyboardButton(text="⚙️ Настройки")],
+    [KeyboardButton(text="📋 Операции"), KeyboardButton(text="⚙️ Меню")],
 ], resize_keyboard=True)
 
+# Старая клавиатура оставлена для совместимости с уже открытыми чатами.
 SAVINGS_KB = ReplyKeyboardMarkup(keyboard=[
     [KeyboardButton(text="➕ Пополнить"), KeyboardButton(text="➖ Снять")],
     [KeyboardButton(text="🎯 Цели"), KeyboardButton(text="📈 Диаграммы")],
@@ -120,6 +126,27 @@ def parse_amount(text):
 
 def strip_amount(text):
     return re.sub(r"\d+(?:[.,]\d{1,2})?", "", text.replace(" ", ""), count=1).strip(" +-—₽$€")
+
+
+def parse_expense_batch(text):
+    """Разбирает многострочный ввод: каждая строка — описание и сумма в конце."""
+    items, errors = [], []
+    lines = [(number, line.strip()) for number, line in enumerate(text.splitlines(), 1) if line.strip()]
+    if len(lines) > MAX_BATCH_ITEMS:
+        return [], [f"За одно сообщение можно добавить не больше {MAX_BATCH_ITEMS} позиций."]
+    pattern = re.compile(r"^(?P<description>.+?)\s+(?P<amount>\d+(?:[.,]\d{1,2})?)$")
+    for number, line in lines:
+        match = pattern.fullmatch(line)
+        if not match:
+            errors.append(f"Строка {number}: нужен формат «название сумма», например «Кола 5».")
+            continue
+        description = match.group("description").strip()
+        amount = float(match.group("amount").replace(",", "."))
+        if not description or amount <= 0:
+            errors.append(f"Строка {number}: укажи название и сумму больше нуля.")
+            continue
+        items.append({"description": description[:100], "amount": amount, "line": number})
+    return items, errors
 
 
 def parse_dt(s):
@@ -189,6 +216,10 @@ class SavingsState(StatesGroup):
     new_goal = State()
 
 
+class SearchState(StatesGroup):
+    query = State()
+
+
 class MenuMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if isinstance(event, Message) and event.text:
@@ -196,7 +227,8 @@ class MenuMiddleware(BaseMiddleware):
                     "🏦 Накопления", "🎯 Бюджеты", "🔁 Регулярные", "📥 Excel",
                     "🔔 Напоминания", "⚙️ Настройки", "⬅️ Главное меню",
                     "➕ Пополнить", "➖ Снять", "🎯 Цели", "📈 Диаграммы",
-                    "📋 История", "📥 Excel накоплений", "❌ Отмена"}
+                    "📋 История", "📥 Excel накоплений", "❌ Отмена",
+                    "📋 Операции", "⚙️ Меню"}
             if event.text in menu:
                 await data["state"].clear()
         return await handler(event, data)
@@ -248,9 +280,10 @@ async def get_pg_pool():
 
 
 class DBCursor:
-    def __init__(self, rows=None, lastrowid=None):
+    def __init__(self, rows=None, lastrowid=None, rowcount=-1):
         self._rows = rows or []
         self.lastrowid = lastrowid
+        self.rowcount = rowcount
 
     async def fetchone(self):
         return self._rows[0] if self._rows else None
@@ -315,8 +348,12 @@ class Database:
             rows = [tuple(record) for record in records]
             lastrowid = records[0]["id"] if is_insert_with_id and records else None
             return DBCursor(rows, lastrowid)
-        await self._conn.execute(prepared, *params)
-        return DBCursor()
+        status = await self._conn.execute(prepared, *params)
+        try:
+            rowcount = int(status.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            rowcount = -1
+        return DBCursor(rowcount=rowcount)
 
     async def executescript(self, script):
         if not USE_POSTGRES:
@@ -553,6 +590,36 @@ async def save_transaction(uid, amount, currency, category_id, description, typ=
     return txid
 
 
+async def save_expense_batch(uid, items, currency):
+    """Атомарно сохраняет позиции и создаёт отсутствующие категории."""
+    saved = []
+    async with db_connect() as db:
+        await db.execute("BEGIN")
+        try:
+            cur = await db.execute("SELECT id,name FROM categories WHERE user_id=? AND type='expense'", (uid,))
+            category_ids = {name.casefold(): cid for cid, name in await cur.fetchall()}
+            created_at = now()
+            for item in items:
+                category = clean_ai_category(item["category"]) or "Другое"
+                key = category.casefold()
+                if key not in category_ids:
+                    cur = await db.execute(
+                        "INSERT INTO categories(user_id,name,type) VALUES(?,?,'expense')",
+                        (uid, category))
+                    category_ids[key] = cur.lastrowid
+                cur = await db.execute("""INSERT INTO transactions
+                    (user_id,amount,currency,category_id,description,type,created_at)
+                    VALUES(?,?,?,?,?,'expense',?)""",
+                    (uid, item["amount"], currency, category_ids[key],
+                     item["description"], created_at))
+                saved.append({**item, "id": cur.lastrowid, "category": category})
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    return saved
+
+
 async def tx_full(uid, txid):
     async with db_connect() as db:
         cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.type,
@@ -777,10 +844,10 @@ def heuristic_category(text, names, typ):
         return "Зарплата" if any(w in t for w in ["зарплат", "зп", "аванс"]) else "Другой доход"
     rules = [
         ("Кафе и рестораны", ["кофе", "кафе", "ресторан", "пицц", "бургер", "суши", "обед", "завтрак", "ужин", "чай", "мак", "kfc"]),
-        ("Продукты", ["продукт", "магазин", "евроопт", "гиппо", "соседи", "молок", "хлеб", "овощ", "фрукт", "мясо"]),
+        ("Продукты", ["продукт", "магазин", "евроопт", "гиппо", "соседи", "молок", "хлеб", "овощ", "фрукт", "мясо", "кола", "сода", "напит"]),
         ("Транспорт", ["такси", "яндекс", "uber", "бензин", "заправ", "автобус", "метро", "маршрут", "поезд", "билет"]),
         ("Здоровье", ["аптек", "лекарств", "врач", "стоматолог", "анализ", "больниц"]),
-        ("Одежда", ["одежд", "обувь", "кроссов", "куртк", "джинс", "футболк"]),
+        ("Одежда", ["одежд", "обувь", "кроссов", "куртк", "джинс", "футболк", "шорт", "брюк", "рубашк"]),
         ("Связь и подписки", ["интернет", "телефон", "связь", "mts", "мтс", "a1", "life", "netflix", "spotify", "подписк"]),
         ("Развлечения", ["кино", "игр", "steam", "концерт", "боулинг", "развлеч"]),
         ("Жильё и ЖКХ", ["жкх", "коммунал", "аренд", "квартплат", "электрич", "квартир"]),
@@ -863,34 +930,83 @@ async def transcribe_voice(bot, file_id):
     return None, "Не удалось распознать голос. Попробуй ещё раз или введи текстом."
 
 
-async def process_operation(m, text, typ):
+async def process_operation(m, text, typ, state=None):
     amount = parse_amount(text)
     if amount is None or amount <= 0:
         await m.answer("Не нашёл сумму. Пример: «кофе 5,50»" if typ == "expense"
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
         return
-    user = await get_user(m.from_user.id)
+    uid = m.from_user.id
+    await ensure_user(uid)
+    user = await get_user(uid)
     currency = user["currency"]
-    categories = await get_categories(m.from_user.id, typ)
+    categories = await get_categories(uid, typ)
     wait = await m.answer("🤖 Определяю категорию и описание…")
-    category = await ai_category(text, categories, typ)
-    description = await ai_description(text, typ)
-    await wait.delete()
+    try:
+        category = await ai_category(text, categories, typ)
+        description = await ai_description(text, typ)
+    finally:
+        await wait.delete()
     cat = next((c for c in categories if c["name"].lower() == category.lower()), None)
     if cat:
-        txid = await save_transaction(m.from_user.id, amount, currency, cat["id"], description, typ)
+        txid = await save_transaction(uid, amount, currency, cat["id"], description, typ)
         await m.answer(f"✅ {'Доход' if typ == 'income' else 'Расход'}: {fmt(amount, currency)}\n"
-                       f"📝 {description}\n{CAT_EMOJI.get(cat['name'], '📂')} Категория: {cat['name']}",
-                       reply_markup=tx_actions(txid))
+                       f"📝 {html.escape(description)}\n{CAT_EMOJI.get(cat['name'], '📂')} "
+                       f"Категория: {html.escape(cat['name'])}", reply_markup=tx_actions(txid))
     else:
+        if state is None:
+            cid = await add_category(uid, category, typ)
+            txid = await save_transaction(uid, amount, currency, cid, description, typ)
+            return await m.answer(f"✅ Сохранено: {fmt(amount, currency)}\n📝 {html.escape(description)}",
+                                  reply_markup=tx_actions(txid))
+        await state.set_state(CatState.choosing)
+        await state.update_data(amount=amount, currency=currency, description=description, typ=typ)
         kb = InlineKeyboardBuilder()
         for c in categories:
             kb.button(text=f"{CAT_EMOJI.get(c['name'], '📂')} {c['name']}", callback_data=f"cat_{typ}_{c['id']}")
-        kb.button(text="➕ Создать новую категорию", callback_data=f"catnew_{typ}")
+        kb.button(text=f"➕ Создать «{category}»", callback_data=f"catnew_{typ}")
+        kb.button(text="❌ Отмена", callback_data="cancel_fsm")
         kb.adjust(2)
-        await m.answer(f"Сумма: {fmt(amount, currency)}\n📝 {description}\n"
-                       f"Предложена новая категория: «{category}». Выбери категорию:",
+        await m.answer(f"Сумма: {fmt(amount, currency)}\n📝 {html.escape(description)}\n"
+                       f"Предложена новая категория: «{html.escape(category)}». Выбери категорию:",
                        reply_markup=kb.as_markup())
+
+
+async def process_expense_input(m, text, state=None):
+    nonempty_lines = [line for line in text.splitlines() if line.strip()]
+    if len(nonempty_lines) < 2:
+        return await process_operation(m, text, "expense", state)
+    items, errors = parse_expense_batch(text)
+    if errors:
+        return await m.answer("Не удалось разобрать список. Ничего не сохранено.\n\n" + "\n".join(errors))
+    uid = m.from_user.id
+    await ensure_user(uid)
+    user = await get_user(uid)
+    categories = await get_categories(uid, "expense")
+    wait = await m.answer(f"⏳ Добавляю позиций: {len(items)}…")
+    semaphore = asyncio.Semaphore(3)
+
+    async def classify(item):
+        async with semaphore:
+            category = await ai_category(item["description"], categories, "expense")
+            return {**item, "category": category}
+
+    try:
+        classified = await asyncio.gather(*(classify(item) for item in items))
+        saved = await save_expense_batch(uid, classified, user["currency"])
+    finally:
+        await wait.delete()
+    total = sum(item["amount"] for item in saved)
+    lines = [f"✅ <b>Добавлено расходов: {len(saved)}</b>",
+             f"Всего: <b>{fmt(total, user['currency'])}</b>", ""]
+    for item in saved:
+        lines.append(f"• {html.escape(item['description'])} — {fmt(item['amount'], user['currency'])} "
+                     f"· {html.escape(item['category'])}")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📋 Изменить или удалить", callback_data="page_recent_0")
+    kb.button(text="⚙️ Меню", callback_data="menu_main")
+    kb.adjust(1)
+    await m.answer("\n".join(lines), reply_markup=kb.as_markup())
 
 
 def tx_actions(txid):
@@ -1199,10 +1315,240 @@ async def build_excel(uid, savings_only=False):
     return out
 
 
+# ---------------- Кнопочное меню и страницы ----------------
+
+
+def main_menu_kb():
+    kb = InlineKeyboardBuilder()
+    for text, data in [
+        ("🏦 Накопления", "menu_savings"), ("🎯 Бюджеты", "menu_budgets"),
+        ("🔁 Регулярные", "menu_recurring"), ("📂 Категории", "menu_categories"),
+        ("🔍 Поиск", "menu_search"), ("📥 Excel", "menu_excel"),
+        ("🔔 Напоминания", "menu_reminders"), ("⚙️ Настройки", "menu_settings"),
+        ("❓ Помощь", "menu_help"),
+    ]:
+        kb.button(text=text, callback_data=data)
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+def savings_inline_kb():
+    kb = InlineKeyboardBuilder()
+    for text, data in [
+        ("➕ Пополнить", "savings_add"), ("➖ Снять", "savings_take"),
+        ("🎯 Цели", "page_goals_0"), ("📈 Диаграммы", "savings_charts"),
+        ("📋 История", "page_savings_0"), ("📥 Excel", "savings_excel"),
+        ("⚙️ Меню", "menu_main"),
+    ]:
+        kb.button(text=text, callback_data=data)
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+def page_parts(rows, page):
+    pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    return rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], page, pages
+
+
+def add_pager(kb, kind, page, pages, back="menu_main"):
+    if pages > 1:
+        buttons = []
+        if page > 0:
+            buttons.append(InlineKeyboardButton(text="← Назад", callback_data=f"page_{kind}_{page-1}"))
+        buttons.append(InlineKeyboardButton(text=f"{page+1}/{pages}", callback_data="noop"))
+        if page + 1 < pages:
+            buttons.append(InlineKeyboardButton(text="Вперёд →", callback_data=f"page_{kind}_{page+1}"))
+        kb.row(*buttons)
+    kb.row(InlineKeyboardButton(text="⚙️ Меню", callback_data=back))
+
+
+async def recent_view(uid, page=0):
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.type,c.name,t.created_at
+            FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
+            WHERE t.user_id=? ORDER BY t.id DESC""", (uid,))
+        rows = await cur.fetchall()
+    visible, page, pages = page_parts(rows, page)
+    text = f"📋 <b>Последние операции · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    for txid, amount, cur, desc, typ, cat, created in visible:
+        text += (f"{'💰' if typ == 'income' else '💸'} <b>{fmt(amount,cur)}</b> — {html.escape(desc or '')}\n"
+                 f"{html.escape(cat or 'Без категории')} · {created[:10]}\n\n")
+        kb.row(InlineKeyboardButton(text=f"✏️ Изменить #{txid}", callback_data=f"edit_{txid}"),
+               InlineKeyboardButton(text=f"↩️ Удалить #{txid}", callback_data=f"undo_{txid}"))
+    if not rows:
+        text += "Операций пока нет."
+    add_pager(kb, "recent", page, pages)
+    return text, kb.as_markup()
+
+
+async def savings_history_view(uid, page=0):
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT s.id,s.amount,s.currency,s.kind,s.created_at,
+            COALESCE(g.emoji || ' ' || g.name,'📦 Без цели') FROM savings_transactions s
+            LEFT JOIN savings_goals g ON g.id=s.goal_id WHERE s.user_id=? ORDER BY s.id DESC""", (uid,))
+        rows = await cur.fetchall()
+    visible, page, pages = page_parts(rows, page)
+    text = f"📋 <b>История накоплений · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    for txid, amount, cur, kind, created, goal in visible:
+        sign = "+" if kind == "add" else "−"
+        text += f"{created[:10]} {sign}{fmt(amount,cur)} · {html.escape(goal)}\n\n"
+        kb.row(InlineKeyboardButton(text=f"↩️ Отменить #{txid}", callback_data=f"sundo_{txid}"))
+    if not rows:
+        text += "Операций с накоплениями пока нет."
+    add_pager(kb, "savings", page, pages, "menu_savings")
+    return text, kb.as_markup()
+
+
+async def recurring_view(uid, page=0):
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT id,amount,currency,description,period,next_date,active
+            FROM recurring WHERE user_id=? ORDER BY id DESC""", (uid,))
+        rows = await cur.fetchall()
+    visible, page, pages = page_parts(rows, page)
+    text = f"🔁 <b>Регулярные расходы · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="➕ Добавить", callback_data="recur_add"))
+    for rid, amount, cur, desc, period, next_date, active in visible:
+        text += (f"{html.escape(desc)} — {fmt(amount,cur)}\n{RECUR_PERIODS.get(period,period)}, "
+                 f"следующий {next_date}\n\n")
+        kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{rid}", callback_data=f"delrecur_{rid}"))
+    if not rows:
+        text += "Список пуст."
+    add_pager(kb, "recur", page, pages)
+    return text, kb.as_markup()
+
+
+async def categories_view(uid, typ, page=0):
+    cats = await get_categories(uid, typ)
+    visible, page, pages = page_parts(cats, page)
+    text = f"📂 <b>Категории {'расходов' if typ == 'expense' else 'доходов'} · {page+1}/{pages}</b>\n\n"
+    text += "\n".join(f"{CAT_EMOJI.get(c['name'],'📂')} {html.escape(c['name'])}" for c in visible)
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="💸 Расходы", callback_data="page_cats_expense_0"),
+           InlineKeyboardButton(text="💰 Доходы", callback_data="page_cats_income_0"))
+    kb.row(InlineKeyboardButton(text="➕ Своя категория", callback_data="cats_new"))
+    add_pager(kb, f"cats_{typ}", page, pages)
+    return text, kb.as_markup()
+
+
+async def goals_view(uid, page=0):
+    goals, legacy = await savings_by_goals(uid)
+    visible, page, pages = page_parts(goals, page)
+    text = f"🎯 <b>Цели накоплений · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    for gid, name, emoji, currency, amount in visible:
+        text += f"{emoji} <b>{html.escape(name)}</b>: {fmt(amount,currency) if abs(amount) > .005 else '0'}\n\n"
+        kb.row(InlineKeyboardButton(text=f"➕ {name[:20]}", callback_data=f"sgoal_add_{gid}"),
+               InlineKeyboardButton(text=f"➖ {name[:20]}", callback_data=f"sgoal_take_{gid}"))
+    if legacy:
+        text += "📦 Старые операции без цели: " + ", ".join(fmt(a,c) for c,a in legacy) + "\n"
+    if not goals and not legacy:
+        text += "Целей пока нет."
+    kb.row(InlineKeyboardButton(text="➕ Новая цель", callback_data="snewgoal_add"))
+    add_pager(kb, "goals", page, pages, "menu_savings")
+    return text, kb.as_markup()
+
+
+async def search_view(uid, query, page=0):
+    q = query.casefold()
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.created_at,c.name,t.type
+            FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
+            WHERE t.user_id=? ORDER BY t.id DESC""", (uid,))
+        rows = [row for row in await cur.fetchall() if q in (row[3] or "").casefold()]
+    visible, page, pages = page_parts(rows, page)
+    text = f"🔍 <b>Поиск: {html.escape(query)} · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    for txid, amount, cur, desc, created, cat, typ in visible:
+        text += (f"{'💰' if typ == 'income' else '💸'} {fmt(amount,cur)} — {html.escape(desc or '')}\n"
+                 f"{created[:10]}, {html.escape(cat or 'Без категории')}\n\n")
+        kb.row(InlineKeyboardButton(text=f"✏️ #{txid}", callback_data=f"edit_{txid}"),
+               InlineKeyboardButton(text=f"↩️ #{txid}", callback_data=f"undo_{txid}"))
+    if not rows:
+        text += "Ничего не найдено."
+    add_pager(kb, "search", page, pages)
+    return text, kb.as_markup()
+
+
+async def budgets_view(uid, page=0):
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT b.id,b.amount,b.currency,c.name FROM budgets b
+            LEFT JOIN categories c ON c.id=b.category_id WHERE b.user_id=? ORDER BY b.id DESC""", (uid,))
+        budgets = await cur.fetchall()
+    stats = await get_stats(uid, month_start())
+    visible, page, pages = page_parts(budgets, page)
+    text = f"🎯 <b>Бюджеты на месяц · {page+1}/{pages}</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="➕ Установить или изменить", callback_data="budget_cats_0"))
+    for bid, amount, cur, name in visible:
+        spent = sum(await convert_safe(r[1], r[2], cur) for r in stats if r[4] == "expense" and r[6] == name)
+        text += f"{html.escape(name or 'Без категории')}: {fmt(spent,cur)} / {fmt(amount,cur)}\n"
+        text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
+        kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{bid}", callback_data=f"delbudget_{bid}"))
+    if not budgets:
+        text += "Бюджеты пока не установлены."
+    add_pager(kb, "budgets", page, pages)
+    return text, kb.as_markup()
+
+
+async def budget_categories_view(uid, page=0):
+    cats = await get_categories(uid, "expense")
+    visible, page, pages = page_parts(cats, page)
+    text = "Выбери категорию для месячного бюджета:"
+    kb = InlineKeyboardBuilder()
+    for cat in visible:
+        kb.row(InlineKeyboardButton(text=f"{CAT_EMOJI.get(cat['name'],'📂')} {cat['name']}",
+                                    callback_data=f"budget_{cat['id']}"))
+    add_pager(kb, "budgetcats", page, pages, "page_budgets_0")
+    return text, kb.as_markup()
+
+
+async def show_page(c, text, keyboard):
+    try:
+        await c.message.edit_text(text, reply_markup=keyboard)
+    except Exception:
+        await c.message.answer(text, reply_markup=keyboard)
+    await c.answer()
+
+
+async def page_handler(c: CallbackQuery, state: FSMContext):
+    data = c.data
+    uid = c.from_user.id
+    page = int(data.rsplit("_", 1)[1])
+    if data.startswith("page_recent_"):
+        text, kb = await recent_view(uid, page)
+    elif data.startswith("page_savings_"):
+        text, kb = await savings_history_view(uid, page)
+    elif data.startswith("page_recur_"):
+        text, kb = await recurring_view(uid, page)
+    elif data.startswith("page_cats_expense_"):
+        text, kb = await categories_view(uid, "expense", page)
+    elif data.startswith("page_cats_income_"):
+        text, kb = await categories_view(uid, "income", page)
+    elif data.startswith("page_goals_"):
+        text, kb = await goals_view(uid, page)
+    elif data.startswith("page_search_"):
+        query = (await state.get_data()).get("search_query", "")
+        if not query:
+            return await c.answer("Повтори поиск через меню.", show_alert=True)
+        text, kb = await search_view(uid, query, page)
+    elif data.startswith("page_budgets_"):
+        text, kb = await budgets_view(uid, page)
+    elif data.startswith("page_budgetcats_"):
+        text, kb = await budget_categories_view(uid, page)
+    else:
+        return await c.answer()
+    await show_page(c, text, kb)
+
+
 # ---------------- Команды ----------------
 
 async def cmd_start(m: Message, state: FSMContext):
-    await state.clear()
+    if state is not None:
+        await state.clear()
     user = await get_user(m.from_user.id)
     if not user:
         await ensure_user(m.from_user.id)
@@ -1213,25 +1559,39 @@ async def cmd_start(m: Message, state: FSMContext):
         await m.answer("👋 Привет! Я помогу вести доходы и расходы.\n\nВыбери основную валюту:",
                        reply_markup=kb.as_markup())
         return
-    await m.answer("Главное меню. Просто напиши трату, например «кофе 5,50», или используй кнопки.",
+    await m.answer("Главное меню. Напиши трату или список трат — каждая строка станет отдельной операцией.",
                    reply_markup=MAIN_KB)
 
 
 async def cmd_help(m: Message):
     await m.answer("""<b>Как пользоваться</b>
 
-• Расход: «кофе 5,50» или кнопка «💸 Расход»
-• Доход: кнопка «💰 Доход», затем «зарплата 2500» — «+» не нужен
+• Одна трата: <code>кофе 5,50</code>
+• Несколько трат — каждая с новой строки:
+<code>Кола 5
+пицца 10
+шорты 89</code>
+Это три отдельные операции на 104.
+• Доход: «💰 Доход», затем <code>зарплата 2500</code>
 • Голосом: отправь voice с суммой и описанием
-• Баланс = начальная сумма + доходы − расходы
-• Статистика: день, неделя, месяц, сравнение, топ, графики
-• Накопления: цели с эмодзи, разные валюты, диаграммы и Excel
-• /find слово — поиск операций
-• /cancel id — отмена операции
-• /export — Excel
-• /backup — резервная копия базы (нужен BACKUP_CHAT_ID)
+• «📋 Операции» — изменение и удаление без команд
+• «⚙️ Меню» — поиск, Excel, накопления, бюджеты и настройки
+• /cancel — отменить текущий ввод
 
-Категории определяются Yandex AI; если нужной нет — бот предложит создать новую.""")
+Если в одной строке списка ошибка, бот не сохранит весь список и покажет, что исправить.""",
+                   reply_markup=main_menu_kb())
+
+
+async def cmd_menu(m: Message):
+    await m.answer("⚙️ <b>Меню</b>", reply_markup=main_menu_kb())
+
+
+async def cmd_search(m: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(SearchState.query)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="cancel_fsm")
+    await m.answer("🔍 Введи слово или часть описания операции:", reply_markup=kb.as_markup())
 
 
 async def cmd_balance(m: Message):
@@ -1253,9 +1613,10 @@ async def cmd_balance(m: Message):
     await m.answer(text, reply_markup=MAIN_KB)
 
 
-async def cmd_savings(m: Message):
-    totals = await savings_totals(m.from_user.id)
-    goals, legacy = await savings_by_goals(m.from_user.id)
+async def cmd_savings(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    totals = await savings_totals(uid)
+    goals, legacy = await savings_by_goals(uid)
     if not totals:
         text = "🏦 <b>Накопления</b>\n\nОбщий остаток: <b>0</b>"
     else:
@@ -1263,49 +1624,37 @@ async def cmd_savings(m: Message):
         text += "\n".join(f"• {fmt(amount, currency)}" for currency, amount in sorted(totals.items()))
     if goals:
         text += "\n\n<b>По целям:</b>"
-        for gid, name, emoji, currency, amount in goals:
-            text += f"\n{emoji} {name}: <b>{fmt(amount,currency) if abs(amount) > .005 else '0'}</b>"
+        for gid, name, emoji, currency, amount in goals[:PAGE_SIZE]:
+            text += f"\n{emoji} {html.escape(name)}: <b>{fmt(amount,currency) if abs(amount) > .005 else '0'}</b>"
+        if len(goals) > PAGE_SIZE:
+            text += "\nВсе цели — на странице «🎯 Цели»."
     if legacy:
         text += "\n\n<b>Ранее без цели:</b>"
         for currency, amount in legacy:
             text += f"\n📦 {fmt(amount,currency)}"
     text += "\n\nНакопления хранятся отдельно и <b>не меняют основной баланс</b>."
-    await m.answer(text, reply_markup=SAVINGS_KB)
-    charts = await build_savings_charts(m.from_user.id)
-    if charts:
-        await m.answer_photo(BufferedInputFile(charts.read(), filename="savings.png"),
-                             caption="Диаграммы по целям и динамика накоплений")
+    await m.answer(text, reply_markup=savings_inline_kb())
 
 
-async def cmd_savings_add(m: Message, state: FSMContext):
+async def cmd_savings_add(m: Message, state: FSMContext, uid=None):
+    uid = uid or m.from_user.id
     await state.clear()
-    goals = await savings_goals(m.from_user.id)
-    kb = InlineKeyboardBuilder()
-    for g in goals:
-        kb.button(text=f"{g['emoji']} {g['name']} · {g['currency']}", callback_data=f"sgoal_add_{g['id']}")
-    kb.button(text="➕ Новая цель", callback_data="snewgoal_add")
-    kb.button(text="❌ Отмена", callback_data="cancel_fsm")
-    kb.adjust(1)
     await state.set_state(SavingsState.mode)
     await state.update_data(kind="add")
-    await m.answer("Куда добавить накопления? Выбери цель или создай новую:", reply_markup=kb.as_markup())
+    text, kb = await goals_view(uid, 0)
+    await m.answer("Куда добавить накопления? Выбери цель или создай новую:\n\n" + text, reply_markup=kb)
 
 
-async def cmd_savings_take(m: Message, state: FSMContext):
+async def cmd_savings_take(m: Message, state: FSMContext, uid=None):
+    uid = uid or m.from_user.id
     await state.clear()
-    goals = await savings_goals(m.from_user.id)
+    goals = await savings_goals(uid)
     if not goals:
-        return await m.answer("Сначала создай цель через «➕ Пополнить».", reply_markup=SAVINGS_KB)
-    kb = InlineKeyboardBuilder()
-    for g in goals:
-        balance = await goal_balance(m.from_user.id, g["id"])
-        kb.button(text=f"{g['emoji']} {g['name']} · {fmt(balance,g['currency'])}",
-                  callback_data=f"sgoal_take_{g['id']}")
-    kb.button(text="❌ Отмена", callback_data="cancel_fsm")
-    kb.adjust(1)
+        return await m.answer("Сначала создай цель через «➕ Пополнить».", reply_markup=savings_inline_kb())
     await state.set_state(SavingsState.mode)
     await state.update_data(kind="take")
-    await m.answer("Откуда снять накопления?", reply_markup=kb.as_markup())
+    text, kb = await goals_view(uid, 0)
+    await m.answer("Откуда снять накопления?\n\n" + text, reply_markup=kb)
 
 
 async def savings_goal_chosen(c: CallbackQuery, state: FSMContext):
@@ -1362,48 +1711,31 @@ async def savings_amount(m: Message, state: FSMContext):
 
 
 async def savings_goals_list(m: Message):
-    goals, legacy = await savings_by_goals(m.from_user.id)
-    if not goals and not legacy:
-        return await m.answer("Целей пока нет. Нажми «➕ Пополнить», чтобы создать первую.")
-    text = "🎯 <b>Цели накоплений</b>\n\n"
-    for gid, name, emoji, currency, amount in goals:
-        text += f"{emoji} <b>{name}</b>\nОстаток: {fmt(amount,currency) if abs(amount) > .005 else '0'} · валюта {currency}\n\n"
-    for currency, amount in legacy:
-        text += f"📦 Без цели (старые операции): {fmt(amount,currency)}\n"
-    await m.answer(text, reply_markup=SAVINGS_KB)
+    text, kb = await goals_view(m.from_user.id, 0)
+    await m.answer(text, reply_markup=kb)
 
 
 async def savings_history(m: Message):
-    async with db_connect() as db:
-        cur = await db.execute("""SELECT s.id,s.amount,s.currency,s.kind,s.note,s.created_at,
-            COALESCE(g.emoji || ' ' || g.name,'📦 Без цели') FROM savings_transactions s
-            LEFT JOIN savings_goals g ON g.id=s.goal_id WHERE s.user_id=? ORDER BY s.id DESC LIMIT 20""",
-            (m.from_user.id,))
-        rows = await cur.fetchall()
-    if not rows:
-        return await m.answer("Операций с накоплениями пока нет.", reply_markup=SAVINGS_KB)
-    text = "📋 <b>Последние операции накоплений</b>\n\n"
-    for r in rows:
-        sign = "+" if r[3] == "add" else "−"
-        text += f"{r[5][8:10]}.{r[5][5:7]} {sign}{fmt(r[1],r[2])} · {r[6]}\n"
-        text += f"<code>/scancel {r[0]}</code>\n"
-    await m.answer(text, reply_markup=SAVINGS_KB)
+    text, kb = await savings_history_view(m.from_user.id, 0)
+    await m.answer(text, reply_markup=kb)
 
 
-async def savings_charts(m: Message):
+async def savings_charts(m: Message, uid=None):
+    uid = uid or m.from_user.id
     wait = await m.answer("📈 Строю диаграммы…")
-    chart = await build_savings_charts(m.from_user.id)
+    chart = await build_savings_charts(uid)
     await wait.delete()
     if not chart:
-        return await m.answer("Пока нет накоплений для диаграммы.", reply_markup=SAVINGS_KB)
+        return await m.answer("Пока нет накоплений для диаграммы.", reply_markup=savings_inline_kb())
     await m.answer_photo(BufferedInputFile(chart.read(), filename="savings.png"),
                          caption="Диаграммы по целям и динамика. Разные валюты приведены к основной по актуальному курсу.")
 
 
-async def savings_excel(m: Message):
+async def savings_excel(m: Message, uid=None):
+    uid = uid or m.from_user.id
     wait = await m.answer("📥 Формирую Excel накоплений…")
     try:
-        file = await build_excel(m.from_user.id, savings_only=True)
+        file = await build_excel(uid, savings_only=True)
         await m.answer_document(BufferedInputFile(file.read(), filename=f"savings_{today()}.xlsx"),
                                 caption="Накопления: операции, остатки по валютам и целям.")
     except Exception as e:
@@ -1419,13 +1751,19 @@ async def cmd_stats(m: Message):
 async def cmd_income(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(IncomeState.text)
-    await m.answer("💰 Введи доход текстом или голосом. Например: «зарплата 2500».\nЗнак «+» не обязателен.\n/cancel — отмена")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="cancel_fsm")
+    await m.answer("💰 Введи доход текстом или голосом. Например: «зарплата 2500».",
+                   reply_markup=kb.as_markup())
 
 
 async def cmd_expense(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(ExpenseState.text)
-    await m.answer("💸 Введи расход текстом или голосом. Например: «кофе 5,50».\n/cancel — отмена")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data="cancel_fsm")
+    await m.answer("💸 Введи одну трату или список — каждая строка с названием и суммой станет отдельной операцией.",
+                   reply_markup=kb.as_markup())
 
 
 async def cmd_cancel(m: Message, state: FSMContext):
@@ -1436,7 +1774,7 @@ async def cmd_cancel(m: Message, state: FSMContext):
     try:
         txid = int(args[1])
     except ValueError:
-        return await m.answer("Используй /cancel ID")
+        return await m.answer("Удалять операции можно кнопками в «📋 Операции».")
     async with db_connect() as db:
         cur = await db.execute("SELECT id FROM transactions WHERE id=? AND user_id=?", (txid, m.from_user.id))
         if not await cur.fetchone():
@@ -1449,29 +1787,33 @@ async def cmd_cancel(m: Message, state: FSMContext):
 async def cmd_savings_cancel(m: Message):
     parts = m.text.split()
     if len(parts) != 2 or not parts[1].isdigit():
-        return await m.answer("Используй /scancel ID")
+        return await m.answer("Отменять операции накоплений можно кнопками в истории.")
     await undo_savings_id(m, int(parts[1]))
 
 
-async def undo_savings_id(m, txid):
+async def undo_savings_id(m, txid, uid=None):
+    uid = uid or m.from_user.id
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
             cur = await db.execute("""SELECT amount,kind,goal_id FROM savings_transactions
-                                      WHERE id=? AND user_id=?""", (txid, m.from_user.id))
+                                      WHERE id=? AND user_id=?""", (txid, uid))
             row = await cur.fetchone()
             if not row:
                 await db.rollback()
                 return await m.answer("Операция накопления не найдена.")
             amount, kind, goal_id = row
-            cur = await db.execute("""SELECT COALESCE(SUM(CASE WHEN kind='add' THEN amount ELSE -amount END),0)
-                                      FROM savings_transactions WHERE user_id=? AND goal_id=?""",
-                                   (m.from_user.id, goal_id))
+            balance_sql = """SELECT COALESCE(SUM(CASE WHEN kind='add' THEN amount ELSE -amount END),0)
+                FROM savings_transactions WHERE user_id=? AND """
+            if goal_id is None:
+                cur = await db.execute(balance_sql + "goal_id IS NULL", (uid,))
+            else:
+                cur = await db.execute(balance_sql + "goal_id=?", (uid, goal_id))
             balance = (await cur.fetchone())[0]
             if kind == "add" and balance - amount < -0.0001:
                 await db.rollback()
                 return await m.answer("Нельзя отменить пополнение: часть денег уже снята.")
-            await db.execute("DELETE FROM savings_transactions WHERE id=? AND user_id=?", (txid, m.from_user.id))
+            await db.execute("DELETE FROM savings_transactions WHERE id=? AND user_id=?", (txid, uid))
             await db.commit()
             await m.answer(f"↩️ Операция накопления #{txid} отменена.")
         except Exception:
@@ -1479,10 +1821,11 @@ async def undo_savings_id(m, txid):
             raise
 
 
-async def cmd_export(m: Message):
+async def cmd_export(m: Message, uid=None):
+    uid = uid or m.from_user.id
     wait = await m.answer("📥 Формирую Excel…")
     try:
-        file = await build_excel(m.from_user.id)
+        file = await build_excel(uid)
         await m.answer_document(BufferedInputFile(file.read(), filename=f"expenses_{today()}.xlsx"),
                                 caption="Твои операции, баланс и расходы по категориям.")
     except Exception as e:
@@ -1491,64 +1834,38 @@ async def cmd_export(m: Message):
     await wait.delete()
 
 
-async def cmd_find(m: Message):
+async def cmd_find(m: Message, state: FSMContext):
     query = m.text.split(maxsplit=1)
     if len(query) < 2:
-        return await m.answer("Используй: /find кофе")
-    q = query[1].casefold()
-    async with db_connect() as db:
-        cur = await db.execute("""SELECT t.amount,t.currency,t.description,t.created_at,c.name,t.type
-                                  FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
-                                  WHERE t.user_id=? ORDER BY t.id DESC""", (m.from_user.id,))
-        rows = [row for row in await cur.fetchall()
-                if q in (row[2] or "").casefold()][:15]
-    if not rows:
-        return await m.answer("Ничего не найдено.")
-    text = f"🔍 <b>Найдено: {query[1]}</b>\n\n"
-    for amount, cur, desc, created, cat, typ in rows:
-        text += f"{'💰' if typ == 'income' else '💸'} {fmt(amount,cur)} — {desc}\n{created[:10]}, {cat or 'Без категории'}\n\n"
-    await m.answer(text)
+        return await m.answer("Поиск доступен кнопкой «🔍 Поиск» в меню.")
+    await state.clear()
+    await state.set_state(SearchState.query)
+    await state.update_data(search_query=query[1])
+    text, kb = await search_view(m.from_user.id, query[1], 0)
+    await m.answer(text, reply_markup=kb)
 
 
-async def cmd_categories(m: Message):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="💸 Расходы", callback_data="cats_expense")
-    kb.button(text="💰 Доходы", callback_data="cats_income")
-    kb.button(text="➕ Своя категория", callback_data="cats_new")
-    kb.adjust(2)
-    await m.answer("📂 Категории:", reply_markup=kb.as_markup())
+async def cmd_categories(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    text, kb = await categories_view(uid, "expense", 0)
+    await m.answer(text, reply_markup=kb)
 
 
-async def cmd_budgets(m: Message):
-    cats = await get_categories(m.from_user.id, "expense")
-    kb = InlineKeyboardBuilder()
-    for c in cats:
-        kb.button(text=f"{CAT_EMOJI.get(c['name'],'📂')} {c['name']}", callback_data=f"budget_{c['id']}")
-    kb.adjust(2)
-    async with db_connect() as db:
-        cur = await db.execute("""SELECT b.id,b.amount,b.currency,c.name FROM budgets b
-            LEFT JOIN categories c ON c.id=b.category_id WHERE b.user_id=?""", (m.from_user.id,))
-        budgets = await cur.fetchall()
-    text = "🎯 <b>Бюджеты на месяц</b>\n\n"
-    for bid, amount, cur, name in budgets:
-        rows = await get_stats(m.from_user.id, month_start())
-        spent = sum(await convert_safe(r[1], r[2], cur) for r in rows if r[4] == "expense" and r[6] == name)
-        text += f"{name}: {fmt(spent,cur)} / {fmt(amount,cur)}\n{bar(spent,amount)} "
-        text += f"({spent/amount*100:.0f}%)\n<code>/delbudget {bid}</code>\n\n"
-    text += "Выбери категорию, чтобы установить или изменить бюджет:"
-    await m.answer(text, reply_markup=kb.as_markup())
+async def cmd_budgets(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    text, kb = await budgets_view(uid, 0)
+    await m.answer(text, reply_markup=kb)
 
 
-async def cmd_recurring(m: Message, state: FSMContext):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="➕ Добавить", callback_data="recur_add")
-    kb.button(text="📋 Список", callback_data="recur_list")
-    kb.adjust(2)
-    await m.answer("🔁 Регулярные расходы: аренда, подписки, интернет и т. д.", reply_markup=kb.as_markup())
+async def cmd_recurring(m: Message, state: FSMContext = None, uid=None):
+    uid = uid or m.from_user.id
+    text, kb = await recurring_view(uid, 0)
+    await m.answer(text, reply_markup=kb)
 
 
-async def cmd_settings(m: Message):
-    user = await get_user(m.from_user.id)
+async def cmd_settings(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    user = await get_user(uid)
     kb = InlineKeyboardBuilder()
     kb.button(text="💱 Валюта", callback_data="settings_currency")
     kb.button(text="🏦 Начальный баланс", callback_data="settings_initial")
@@ -1556,17 +1873,20 @@ async def cmd_settings(m: Message):
     kb.button(text="💼 Зарплата", callback_data="settings_salary")
     kb.button(text="🔔 Дайджест", callback_data="settings_digest")
     kb.button(text="📋 Последние операции", callback_data="settings_recent")
+    kb.button(text="⚙️ Меню", callback_data="menu_main")
     kb.adjust(2)
     await m.answer(f"⚙️ <b>Настройки</b>\nОсновная валюта: {user['currency']}\n"
                    f"Начальный баланс: {fmt(user['initial_balance'],user['initial_currency'])}\n"
                    f"Дайджест: {user['digest'] or 'off'}", reply_markup=kb.as_markup())
 
 
-async def cmd_reminders(m: Message):
-    user = await get_user(m.from_user.id)
+async def cmd_reminders(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    user = await get_user(uid)
     kb = InlineKeyboardBuilder()
     for text, data in [("Ежедневно 21:00", "digest_daily"), ("Еженедельно", "digest_weekly"),
-                       ("Выключить", "digest_off"), ("💼 День зарплаты", "remind_salary")]:
+                       ("Выключить", "digest_off"), ("💼 День зарплаты", "remind_salary"),
+                       ("⚙️ Меню", "menu_main")]:
         kb.button(text=text, callback_data=data)
     kb.adjust(1)
     salary = f"{user['salary_day']} числа" if user["salary_day"] else "не настроена"
@@ -1585,6 +1905,40 @@ async def cmd_backup(m: Message):
 async def callback_handler(c: CallbackQuery, state: FSMContext):
     data = c.data
     uid = c.from_user.id
+    await c.answer()
+    if data == "noop":
+        return
+    if data == "cancel_fsm":
+        await state.clear()
+        return await c.message.answer("Действие отменено.", reply_markup=MAIN_KB)
+    if data == "menu_main":
+        return await c.message.answer("⚙️ <b>Меню</b>", reply_markup=main_menu_kb())
+    if data == "menu_savings":
+        return await cmd_savings(c.message, uid)
+    if data == "menu_budgets":
+        return await cmd_budgets(c.message, uid)
+    if data == "menu_recurring":
+        return await cmd_recurring(c.message, uid=uid)
+    if data == "menu_categories":
+        return await cmd_categories(c.message, uid)
+    if data == "menu_search":
+        return await cmd_search(c.message, state)
+    if data == "menu_excel":
+        return await cmd_export(c.message, uid)
+    if data == "menu_reminders":
+        return await cmd_reminders(c.message, uid)
+    if data == "menu_settings":
+        return await cmd_settings(c.message, uid)
+    if data == "menu_help":
+        return await cmd_help(c.message)
+    if data == "savings_add":
+        return await cmd_savings_add(c.message, state, uid)
+    if data == "savings_take":
+        return await cmd_savings_take(c.message, state, uid)
+    if data == "savings_charts":
+        return await savings_charts(c.message, uid)
+    if data == "savings_excel":
+        return await savings_excel(c.message, uid)
     if data.startswith("curr_"):
         currency = data.split("_")[1]
         async with db_connect() as db:
@@ -1605,45 +1959,56 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         fsm = await state.get_data()
         amount, description = fsm.get("amount"), fsm.get("description")
         if not amount:
-            return await c.answer("Данные устарели, повтори операцию.", show_alert=True)
+            return await c.message.answer("Данные устарели, повтори операцию.")
+        async with db_connect() as db:
+            cur = await db.execute("SELECT id FROM categories WHERE id=? AND user_id=? AND type=?",
+                                   (int(cid), uid, typ))
+            if not await cur.fetchone():
+                return await c.message.answer("Категория не найдена.")
         txid = await save_transaction(uid, amount, fsm["currency"], int(cid), description, typ)
         await state.clear()
-        await c.message.edit_text(f"✅ Сохранено: {fmt(amount,fsm['currency'])}\n{description}", reply_markup=tx_actions(txid))
-    elif data.startswith("catnew_"):
+        return await c.message.edit_text(
+            f"✅ Сохранено: {fmt(amount,fsm['currency'])}\n{html.escape(description)}",
+            reply_markup=tx_actions(txid))
+    if data.startswith("catnew_"):
         typ = data.split("_")[1]
         await state.set_state(CustomCatState.text)
         await state.update_data(typ=typ)
-        await c.message.answer("Введи название новой категории:")
-    elif data.startswith("edit_"):
+        return await c.message.answer("Введи название новой категории:")
+    if data.startswith("edit_"):
         txid = int(data.split("_")[1])
+        if not await tx_full(uid, txid):
+            return await c.message.answer("Операция не найдена.")
         await state.set_state(EditState.text)
         await state.update_data(txid=txid)
-        await c.message.answer("Введи новую сумму и описание, например «такси 15»:")
-    elif data.startswith("undo_"):
+        return await c.message.answer("Введи новую сумму и описание, например «такси 15»:")
+    if data.startswith("undo_"):
         txid = int(data.split("_")[1])
+        if not await tx_full(uid, txid):
+            return await c.message.answer("Операция не найдена или уже удалена.")
         async with db_connect() as db:
             await db.execute("DELETE FROM transactions WHERE id=? AND user_id=?", (txid, uid))
             await db.commit()
-        await c.message.edit_text(f"↩️ Операция #{txid} отменена.")
-    elif data.startswith("stats_"):
+        return await c.message.edit_text(f"↩️ Операция #{txid} отменена.")
+    if data.startswith("sundo_"):
+        return await undo_savings_id(c.message, int(data.split("_")[1]), uid)
+    if data.startswith("stats_"):
         action = data.split("_")[1]
         if action == "day":
-            text = await stats_text(uid, today(), "Сегодня")
-            return await c.message.answer(text)
+            return await c.message.answer(await stats_text(uid, today(), "Сегодня"))
         if action == "week":
-            text = await stats_text(uid, (datetime.now()-timedelta(days=7)).strftime("%Y-%m-%d"), "Последние 7 дней")
-            return await c.message.answer(text)
+            start = (datetime.now()-timedelta(days=7)).strftime("%Y-%m-%d")
+            return await c.message.answer(await stats_text(uid, start, "Последние 7 дней"))
         if action == "month":
-            text = await stats_text(uid, month_start(), month_label(month_start()[:7]))
-            return await c.message.answer(text)
+            return await c.message.answer(await stats_text(uid, month_start(), month_label(month_start()[:7])))
         if action == "compare":
             return await c.message.answer(await comparison_text(uid))
         if action == "top":
             return await c.message.answer(await top_text(uid))
         if action == "search":
-            return await c.message.answer("Введи /find и слово, например: /find кофе")
+            return await cmd_search(c.message, state)
         if action == "excel":
-            return await cmd_export(c.message)
+            return await cmd_export(c.message, uid)
         if action == "charts":
             wait = await c.message.answer("📈 Строю графики…")
             chart = await build_chart(uid, month_start(), month_label(month_start()[:7]))
@@ -1651,83 +2016,87 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
             if chart:
                 return await c.message.answer_photo(BufferedInputFile(chart.read(), filename="stats.png"))
             return await c.message.answer("Пока нет расходов для графика.")
-    elif data.startswith("budget_"):
+    if data.startswith("budget_cats_"):
+        text, kb = await budget_categories_view(uid, int(data.rsplit("_", 1)[1]))
+        return await c.message.answer(text, reply_markup=kb)
+    if data.startswith("budget_"):
         cid = int(data.split("_")[1])
         await state.set_state(BudgetState.amount)
         await state.update_data(category_id=cid)
-        await c.message.answer("Введи лимит на месяц в основной валюте:")
-    elif data.startswith("delbudget_"):
-        pass
-    elif data.startswith("cats_"):
+        return await c.message.answer("Введи лимит на месяц в основной валюте:")
+    if data.startswith("delbudget_"):
+        bid = int(data.split("_")[1])
+        async with db_connect() as db:
+            await db.execute("DELETE FROM budgets WHERE id=? AND user_id=?", (bid, uid))
+            await db.commit()
+        text, kb = await budgets_view(uid, 0)
+        return await c.message.answer("🗑 Бюджет удалён.\n\n" + text, reply_markup=kb)
+    if data.startswith("delrecur_"):
+        rid = int(data.split("_")[1])
+        async with db_connect() as db:
+            await db.execute("DELETE FROM recurring WHERE id=? AND user_id=?", (rid, uid))
+            await db.commit()
+        text, kb = await recurring_view(uid, 0)
+        return await c.message.answer("🗑 Регулярный расход удалён.\n\n" + text, reply_markup=kb)
+    if data.startswith("cats_"):
         action = data.split("_")[1]
         if action == "new":
             kb = InlineKeyboardBuilder()
             kb.button(text="Расход", callback_data="catnew_expense")
             kb.button(text="Доход", callback_data="catnew_income")
+            kb.adjust(2)
             return await c.message.answer("Тип категории:", reply_markup=kb.as_markup())
-        cats = await get_categories(uid, action)
-        text = f"📂 Категории {'расходов' if action == 'expense' else 'доходов'}:\n"
-        text += "\n".join(f"{CAT_EMOJI.get(x['name'],'📂')} {x['name']}" for x in cats)
-        return await c.message.answer(text)
-    elif data == "settings_currency":
+        text, kb = await categories_view(uid, action, 0)
+        return await c.message.answer(text, reply_markup=kb)
+    if data == "settings_currency":
         kb = InlineKeyboardBuilder()
         for cur in CURRENCIES:
             kb.button(text=cur, callback_data=f"curr_{cur}")
         kb.adjust(3)
         return await c.message.answer("Выбери валюту:", reply_markup=kb.as_markup())
-    elif data == "settings_initial":
+    if data == "settings_initial":
         await state.set_state(OnboardState.balance)
         return await c.message.answer("Введи новый начальный баланс. Операции не удалятся.")
-    elif data == "settings_cats":
-        return await cmd_categories(c.message)
-    elif data == "settings_recent":
-        async with db_connect() as db:
-            cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.type,c.name
-                FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
-                WHERE t.user_id=? ORDER BY t.id DESC LIMIT 15""", (uid,))
-            rows = await cur.fetchall()
-        text = "📋 <b>Последние операции</b>\n\n"
-        for r in rows:
-            text += f"{'💰' if r[4]=='income' else '💸'} {fmt(r[1],r[2])} — {r[3]}\n{r[5] or ''} · <code>/cancel {r[0]}</code>\n"
-        return await c.message.answer(text if rows else "Операций пока нет.")
-    elif data in ("settings_salary", "remind_salary"):
+    if data == "settings_cats":
+        return await cmd_categories(c.message, uid)
+    if data == "settings_recent":
+        text, kb = await recent_view(uid, 0)
+        return await c.message.answer(text, reply_markup=kb)
+    if data in ("settings_salary", "remind_salary"):
         await state.set_state(RecurState.text)
         await state.update_data(salary=True)
         return await c.message.answer("Введи день зарплаты и сумму, например: «25 2500».\nНапоминание придёт 25 числа.")
-    elif data == "settings_digest":
-        return await cmd_reminders(c.message)
-    elif data.startswith("digest_"):
+    if data == "settings_digest":
+        return await cmd_reminders(c.message, uid)
+    if data.startswith("digest_"):
         mode = data.split("_")[1]
         async with db_connect() as db:
             await db.execute("UPDATE users SET digest=? WHERE user_id=?", (mode, uid))
             await db.commit()
         return await c.message.answer(f"Дайджест: {mode}")
-    elif data == "recur_add":
+    if data == "recur_add":
         await state.set_state(RecurState.text)
         return await c.message.answer("Введи регулярный расход: «интернет 30»")
-    elif data == "recur_list":
-        async with db_connect() as db:
-            cur = await db.execute("SELECT id,amount,currency,description,period,next_date,active FROM recurring WHERE user_id=?", (uid,))
-            rows = await cur.fetchall()
-        text = "🔁 <b>Регулярные расходы</b>\n\n"
-        for r in rows:
-            text += f"{r[3]} — {fmt(r[1],r[2])}, {RECUR_PERIODS.get(r[4],r[4])}, следующий {r[5]}\n<code>/delrecur {r[0]}</code>\n\n"
-        return await c.message.answer(text if rows else text + "Список пуст.")
-    elif data.startswith("recurperiod_"):
+    if data == "recur_list":
+        text, kb = await recurring_view(uid, 0)
+        return await c.message.answer(text, reply_markup=kb)
+    if data.startswith("recurperiod_"):
         period = data.split("_")[1]
         fsm = await state.get_data()
         amount, desc = fsm.get("amount"), fsm.get("description")
+        if not amount or period not in RECUR_PERIODS:
+            return await c.message.answer("Данные устарели. Добавь регулярный расход ещё раз.")
         cats = await get_categories(uid, "expense")
         cat = await ai_category(desc, cats, "expense")
-        cid = next((x["id"] for x in cats if x["name"] == cat), cats[0]["id"])
-        next_date = today()
+        cid = next((x["id"] for x in cats if x["name"].casefold() == cat.casefold()), None)
+        if cid is None:
+            cid = await add_category(uid, cat, "expense")
         async with db_connect() as db:
             await db.execute("""INSERT INTO recurring(user_id,amount,currency,category_id,description,period,next_date)
-                VALUES(?,?,?,?,?,?,?)""", (uid, amount, fsm["currency"], cid, desc, period, next_date))
+                VALUES(?,?,?,?,?,?,?)""", (uid, amount, fsm["currency"], cid, desc, period, today()))
             await db.commit()
         await state.clear()
         return await c.message.answer(f"✅ {desc}: {fmt(amount,fsm['currency'])}, {RECUR_PERIODS[period]}.")
-    await c.answer()
 
 
 # ---------------- FSM ввод ----------------
@@ -1748,28 +2117,39 @@ async def onboard_balance(m: Message, state: FSMContext):
 
 async def income_text(m: Message, state: FSMContext):
     await state.clear()
-    await process_operation(m, m.text, "income")
+    await process_operation(m, m.text, "income", state)
 
 
 async def expense_text(m: Message, state: FSMContext):
     await state.clear()
-    await process_operation(m, m.text, "expense")
+    await process_expense_input(m, m.text, state)
 
 
 async def custom_cat_text(m: Message, state: FSMContext):
     fsm = await state.get_data()
     name = m.text.strip()[:40]
+    if not name:
+        return await m.answer("Название категории не должно быть пустым.")
     typ = fsm.get("typ", "expense")
     cid = await add_category(m.from_user.id, name, typ)
     amount = fsm.get("amount")
+    await state.clear()
     if amount:
         txid = await save_transaction(m.from_user.id, amount, fsm["currency"], cid,
                                       fsm.get("description") or heuristic_description(name, amount, typ), typ)
-        await state.clear()
-        await m.answer(f"✅ Категория «{name}» создана, операция сохранена.", reply_markup=tx_actions(txid))
+        await m.answer(f"✅ Категория «{html.escape(name)}» создана, операция сохранена.",
+                       reply_markup=tx_actions(txid))
     else:
-        await state.clear()
-        await m.answer(f"✅ Категория «{name}» создана.")
+        await m.answer(f"✅ Категория «{html.escape(name)}» создана.")
+
+
+async def search_text(m: Message, state: FSMContext):
+    query = m.text.strip()
+    if not query:
+        return await m.answer("Введи слово для поиска.")
+    await state.update_data(search_query=query)
+    text, kb = await search_view(m.from_user.id, query, 0)
+    await m.answer(text, reply_markup=kb)
 
 
 async def edit_text(m: Message, state: FSMContext):
@@ -1813,10 +2193,10 @@ async def recur_text(m: Message, state: FSMContext):
         parts = m.text.split()
         try:
             day = int(parts[0])
-            amount = parse_amount(m.text)
-            if not 1 <= day <= 31 or amount is None:
+            amount = parse_amount(parts[1])
+            if not 1 <= day <= 31 or amount is None or amount <= 0:
                 raise ValueError
-        except ValueError:
+        except (ValueError, IndexError):
             return await m.answer("Пример: «25 2500» — день и сумма.")
         async with db_connect() as db:
             await db.execute("UPDATE users SET salary_day=?,salary_amount=? WHERE user_id=?",
@@ -1848,15 +2228,18 @@ async def voice_handler(m: Message, state: FSMContext):
     await wait.delete()
     if error:
         return await m.answer(error)
-    await m.answer(f"🎙 Распознано: «{text}»")
+    await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
     await state.clear()
-    await process_operation(m, text, typ)
+    if typ == "income":
+        await process_operation(m, text, typ, state)
+    else:
+        await process_expense_input(m, text, state)
 
 
 async def text_handler(m: Message, state: FSMContext):
     if m.text.startswith("/"):
         return
-    await process_operation(m, m.text, "expense")
+    await process_expense_input(m, m.text, state)
 
 
 async def delete_command(m: Message):
@@ -1887,31 +2270,57 @@ async def scheduler(bot):
         await asyncio.sleep(20)
 
 
+def next_recurring_date(value, period):
+    d = datetime.strptime(value, "%Y-%m-%d")
+    if period == "day":
+        d += timedelta(days=1)
+    elif period == "week":
+        d += timedelta(days=7)
+    elif period == "month":
+        month = d.month + 1
+        year = d.year + (month - 1) // 12
+        month = (month - 1) % 12 + 1
+        d = d.replace(year=year, month=month, day=min(d.day, monthrange(year, month)[1]))
+    elif period == "year":
+        year = d.year + 1
+        d = d.replace(year=year, day=min(d.day, monthrange(year, d.month)[1]))
+    else:
+        raise ValueError(f"Неизвестный период: {period}")
+    return d.strftime("%Y-%m-%d")
+
+
 async def process_recurring(bot):
     async with db_connect() as db:
-        cur = await db.execute("SELECT id,user_id,amount,currency,category_id,description,period,next_date FROM recurring WHERE active=1 AND next_date<=?", (today(),))
+        cur = await db.execute("""SELECT id,user_id,amount,currency,category_id,description,period,next_date
+            FROM recurring WHERE active=1 AND next_date<=? ORDER BY id""", (today(),))
         rows = await cur.fetchall()
-        for r in rows:
-            rid, uid, amount, cur_name, cid, desc, period, next_date = r
-            await save_transaction(uid, amount, cur_name, cid, desc, "expense")
-            d = datetime.strptime(next_date, "%Y-%m-%d")
-            if period == "day":
-                d += timedelta(days=1)
-            elif period == "week":
-                d += timedelta(days=7)
-            elif period == "month":
-                month = d.month + 1
-                year = d.year + (month-1)//12
-                month = (month-1)%12 + 1
-                d = d.replace(year=year, month=month)
-            else:
-                d = d.replace(year=d.year+1)
-            await db.execute("UPDATE recurring SET next_date=? WHERE id=?", (d.strftime("%Y-%m-%d"), rid))
-            await db.commit()
+    for rid, uid, amount, cur_name, cid, desc, period, next_date in rows:
+        try:
+            following_date = next_recurring_date(next_date, period)
+        except ValueError:
+            log.exception("Некорректная дата регулярного расхода #%s", rid)
+            continue
+        async with db_connect() as db:
+            await db.execute("BEGIN")
             try:
-                await bot.send_message(uid, f"🔁 Добавлен регулярный расход: {desc} — {fmt(amount,cur_name)}")
+                # Условный UPDATE блокирует повторную обработку после сбоя или из второго процесса.
+                cur = await db.execute("""UPDATE recurring SET next_date=?
+                    WHERE id=? AND next_date=? AND active=1""", (following_date, rid, next_date))
+                if cur.rowcount != 1:
+                    await db.rollback()
+                    continue
+                await db.execute("""INSERT INTO transactions
+                    (user_id,amount,currency,category_id,description,type,created_at)
+                    VALUES(?,?,?,?,?,'expense',?)""", (uid, amount, cur_name, cid, desc, now()))
+                await db.commit()
             except Exception:
-                pass
+                await db.rollback()
+                log.exception("Регулярный расход #%s", rid)
+                continue
+        try:
+            await bot.send_message(uid, f"🔁 Добавлен регулярный расход: {html.escape(desc)} — {fmt(amount,cur_name)}")
+        except Exception:
+            pass
 
 
 async def process_reminders(bot, current):
@@ -1995,12 +2404,7 @@ async def telegram_webhook(request):
     return web.Response(text="OK")
 
 
-async def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN")
-    await init_db()
-    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    dp = Dispatcher(storage=MemoryStorage())
+def build_router():
     router = Router()
     router.message.middleware(MenuMiddleware())
     router.message.register(cmd_start, CommandStart())
@@ -2021,7 +2425,10 @@ async def main():
     router.message.register(cmd_export, F.text == "📥 Excel")
     router.message.register(cmd_reminders, F.text == "🔔 Напоминания")
     router.message.register(cmd_settings, F.text == "⚙️ Настройки")
+    router.message.register(cmd_menu, F.text == "⚙️ Меню")
+    router.message.register(recent_view_message, F.text == "📋 Операции")
     router.message.register(cmd_start, F.text == "⬅️ Главное меню")
+    # Старые команды оставлены как скрытые alias для обратной совместимости.
     router.message.register(cmd_export, Command("export"))
     router.message.register(cmd_find, Command("find"))
     router.message.register(cmd_cancel, Command("cancel"))
@@ -2029,26 +2436,49 @@ async def main():
     router.message.register(cmd_categories, Command("categories"))
     router.message.register(cmd_backup, Command("backup"))
     router.message.register(delete_command, Command("delbudget", "delrecur"))
-    router.message.register(onboard_balance, OnboardState.balance)
+    router.message.register(onboard_balance, OnboardState.balance, F.text)
     router.message.register(income_text, IncomeState.text, F.text)
     router.message.register(expense_text, ExpenseState.text, F.text)
-    router.message.register(custom_cat_text, CustomCatState.text)
-    router.message.register(edit_text, EditState.text)
-    router.message.register(budget_amount, BudgetState.amount)
-    router.message.register(recur_text, RecurState.text)
-    router.message.register(savings_goal_text, SavingsState.new_goal)
-    router.message.register(savings_amount, SavingsState.amount)
+    router.message.register(custom_cat_text, CustomCatState.text, F.text)
+    router.message.register(search_text, SearchState.query, F.text)
+    router.message.register(edit_text, EditState.text, F.text)
+    router.message.register(budget_amount, BudgetState.amount, F.text)
+    router.message.register(recur_text, RecurState.text, F.text)
+    router.message.register(savings_goal_text, SavingsState.new_goal, F.text)
+    router.message.register(savings_amount, SavingsState.amount, F.text)
     router.message.register(voice_handler, F.voice)
     router.message.register(text_handler, F.text)
+    router.callback_query.register(page_handler, F.data.startswith("page_"))
     router.callback_query.register(savings_goal_chosen, F.data.regexp(r"^sgoal_(add|take)_\d+$"))
     router.callback_query.register(savings_new_goal, F.data.startswith("snewgoal_"))
     router.callback_query.register(callback_handler)
-    dp.include_router(router)
+    return router
+
+
+async def recent_view_message(m: Message):
+    text, kb = await recent_view(m.from_user.id, 0)
+    await m.answer(text, reply_markup=kb)
+
+
+async def main():
+    if not TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN")
+    if REQUIRE_POSTGRES and not USE_POSTGRES:
+        raise RuntimeError("На сервере обязателен DATABASE_URL: временный SQLite отключён для защиты данных.")
+    await init_db()
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="help", description="Как пользоваться"),
+        BotCommand(command="cancel", description="Отменить текущий ввод"),
+    ])
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(build_router())
     asyncio.create_task(scheduler(bot))
     asyncio.create_task(backup_loop(bot))
 
     if WEBHOOK_URL:
-        await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=True)
+        await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=False)
         app = web.Application()
         app["bot"] = bot
         app["dp"] = dp
@@ -2062,7 +2492,7 @@ async def main():
         log.info("Webhook server started on port %s", PORT)
         await asyncio.Event().wait()
     else:
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
 
 
