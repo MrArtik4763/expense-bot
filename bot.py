@@ -5,6 +5,7 @@ import ssl
 import csv
 import json
 import html
+import time
 from calendar import monthrange
 import asyncio
 import logging
@@ -770,13 +771,27 @@ def parse_goal_text(text):
 YANDEX_CHAT_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 YANDEX_STT_URL = "https://stt.api.cloud.yandex.net/speech/v1/stt:recognize"
 
+# Предохранитель: после сбоя провайдер пропускается 5 минут,
+# чтобы каждое сообщение не ждало полного таймаута заново.
+_LLM_DOWN = {}
+LLM_DOWN_TTL = 300
+LLM_TIMEOUT = 12
+
+
+def _llm_available(name):
+    return time.monotonic() >= _LLM_DOWN.get(name, 0.0)
+
+
+def _llm_mark_down(name):
+    _LLM_DOWN[name] = time.monotonic() + LLM_DOWN_TTL
+
 
 def yandex_model_uri():
     return f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}/latest"
 
 
 async def yandex_llm(prompt, system="Ты помощник финансового Telegram-бота."):
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
+    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or not _llm_available("yandex"):
         return None
     payload = {
         "model": yandex_model_uri(), "temperature": 0.2, "max_tokens": 500,
@@ -787,21 +802,23 @@ async def yandex_llm(prompt, system="Ты помощник финансовог�
         async with aiohttp.ClientSession() as session:
             async with session.post(YANDEX_CHAT_URL, json=payload, ssl=SSL_CTX,
                 headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
-                timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                timeout=aiohttp.ClientTimeout(total=LLM_TIMEOUT)) as resp:
                 body = await resp.text()
                 if resp.status != 200:
                     log.warning("Yandex LLM %s: %s", resp.status, body[:300])
+                    _llm_mark_down("yandex")
                     return None
                 data = json.loads(body)
                 return data["choices"][0]["message"]["content"].strip()
     except Exception as e:
         log.warning("Yandex LLM недоступен: %s", e)
+        _llm_mark_down("yandex")
         return None
 
 
 async def groq_llm(prompt, system="Ты помощник финансового Telegram-бота."):
     """Необязательный резерв, если настроен GROQ_API_KEY."""
-    if not GROQ_API_KEY:
+    if not GROQ_API_KEY or not _llm_available("groq"):
         return None
     payload = {
         "model": GROQ_MODEL, "temperature": 0.2, "max_tokens": 500,
@@ -812,14 +829,16 @@ async def groq_llm(prompt, system="Ты помощник финансового 
         async with aiohttp.ClientSession() as session:
             async with session.post("https://api.groq.com/openai/v1/chat/completions",
                 json=payload, ssl=SSL_CTX, headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                timeout=aiohttp.ClientTimeout(total=LLM_TIMEOUT)) as resp:
                 data = await resp.json()
                 if resp.status != 200:
                     log.warning("Groq LLM %s: %s", resp.status, data)
+                    _llm_mark_down("groq")
                     return None
                 return data["choices"][0]["message"]["content"].strip()
     except Exception as e:
         log.warning("Groq LLM недоступен: %s", e)
+        _llm_mark_down("groq")
         return None
 
 
@@ -949,8 +968,9 @@ async def process_operation(m, text, typ, state=None):
     categories = await get_categories(uid, typ)
     wait = await m.answer("🤖 Определяю категорию и описание…")
     try:
-        category = await ai_category(text, categories, typ)
-        description = await ai_description(text, typ)
+        category, description = await asyncio.gather(
+            ai_category(text, categories, typ),
+            ai_description(text, typ))
     finally:
         await wait.delete()
     cat = next((c for c in categories if c["name"].lower() == category.lower()), None)
@@ -2324,7 +2344,12 @@ async def process_recurring(bot):
         rows = await cur.fetchall()
     for rid, uid, amount, cur_name, cid, desc, period, next_date in rows:
         try:
+            # Пропускаем все просроченные даты разом: иначе правило,
+            # пропущенное пока бот был выключен, срабатывает каждую минуту,
+            # пока не «догонит» сегодняшний день — это и был бесконечный спам.
             following_date = next_recurring_date(next_date, period)
+            while following_date <= today():
+                following_date = next_recurring_date(following_date, period)
         except ValueError:
             log.exception("Некорректная дата регулярного расхода #%s", rid)
             continue
