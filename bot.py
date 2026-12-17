@@ -8,6 +8,7 @@ import html
 import time
 from calendar import monthrange
 import asyncio
+import hmac
 import logging
 import aiosqlite
 import asyncpg
@@ -34,6 +35,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("expense_bot")
 
 TOKEN = os.getenv("BOT_TOKEN", "")
+WEBHOOK_SECRET = hmac.new(TOKEN.encode(), b"expense-bot/webhook", "sha256").hexdigest()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "")
 YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "")
@@ -395,6 +397,8 @@ async def init_db():
         return
     async with db_connect() as db:
         await db.executescript("""
+        CREATE TABLE IF NOT EXISTS telegram_updates(
+            update_id BIGINT PRIMARY KEY, received_at TEXT, processed_at TEXT);
         CREATE TABLE IF NOT EXISTS users(
             user_id INTEGER PRIMARY KEY, currency TEXT DEFAULT 'BYN',
             created_at TEXT, initial_balance REAL DEFAULT 0,
@@ -447,6 +451,8 @@ async def init_db():
 async def init_postgres():
     async with db_connect() as db:
         await db.executescript("""
+        CREATE TABLE IF NOT EXISTS telegram_updates(
+            update_id BIGINT PRIMARY KEY, received_at TEXT, processed_at TEXT);
         CREATE TABLE IF NOT EXISTS users(
             user_id BIGINT PRIMARY KEY, currency TEXT DEFAULT 'BYN',
             created_at TEXT, initial_balance DOUBLE PRECISION DEFAULT 0,
@@ -775,7 +781,7 @@ YANDEX_STT_URL = "https://stt.api.cloud.yandex.net/speech/v1/stt:recognize"
 # чтобы каждое сообщение не ждало полного таймаута заново.
 _LLM_DOWN = {}
 LLM_DOWN_TTL = 300
-LLM_TIMEOUT = 12
+LLM_TIMEOUT = 5
 
 
 def _llm_available(name):
@@ -869,7 +875,7 @@ def heuristic_category(text, names, typ):
         return "Зарплата" if any(w in t for w in ["зарплат", "зп", "аванс"]) else "Другой доход"
     rules = [
         ("Кафе и рестораны", ["кофе", "кафе", "ресторан", "пицц", "бургер", "суши", "обед", "завтрак", "ужин", "чай", "мак", "kfc"]),
-        ("Продукты", ["продукт", "магазин", "евроопт", "гиппо", "соседи", "молок", "хлеб", "овощ", "фрукт", "мясо", "кола", "сода", "напит"]),
+        ("Продукты", ["продукт", "магазин", "евроопт", "гиппо", "соседи", "молок", "хлеб", "батон", "булоч", "овощ", "фрукт", "мясо", "кола", "сода", "напит"]),
         ("Транспорт", ["такси", "яндекс", "uber", "бензин", "заправ", "автобус", "метро", "маршрут", "поезд", "билет"]),
         ("Здоровье", ["аптек", "лекарств", "врач", "стоматолог", "анализ", "больниц"]),
         ("Одежда", ["одежд", "обувь", "кроссов", "куртк", "джинс", "футболк", "шорт", "брюк", "рубашк"]),
@@ -905,31 +911,37 @@ async def ai_description(text, typ):
 # ---------------- Распознавание голоса: Yandex SpeechKit + резерв Groq ----------------
 
 async def transcribe_voice(bot, file_id):
-    file = await bot.get_file(file_id)
-    buffer = io.BytesIO()
-    await bot.download_file(file.file_path, buffer)
-    audio = buffer.getvalue()
+    try:
+        file = await bot.get_file(file_id)
+        buffer = io.BytesIO()
+        await bot.download_file(file.file_path, buffer)
+        audio = buffer.getvalue()
+    except Exception as exc:
+        log.warning("Telegram voice download failed: %s", type(exc).__name__)
+        return None, "Не удалось скачать голосовое. Отправь его ещё раз."
+    if not audio:
+        return None, "Пустая запись. Запиши голосовое ещё раз."
     if len(audio) > 1_000_000:
         return None, "Голосовое слишком длинное. Запиши до 30 секунд и не больше 1 МБ."
 
-    # Синхронный SpeechKit v3 принимает Telegram OGG/Opus напрямую.
-    if YANDEX_API_KEY and YANDEX_FOLDER_ID:
-        params = {"folderId": YANDEX_FOLDER_ID, "format": "oggopus", "lang": "ru-RU"}
+    # Синхронный SpeechKit v1 принимает Telegram OGG/Opus напрямую.
+    if YANDEX_API_KEY:
+        params = {"format": "oggopus", "lang": "ru-RU"}
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(YANDEX_STT_URL, params=params, data=audio,
                     headers={"Authorization": f"Api-Key {YANDEX_API_KEY}",
                              "Content-Type": "application/octet-stream"},
-                    ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                    ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=12)) as resp:
                     body = await resp.text()
                     if resp.status == 200:
-                        result = json.loads(body).get("result", "")
+                        result = (json.loads(body).get("result") or "").strip()
                         if result:
                             return result, None
-                        return None, "Речь не распознана. Попробуй записать чётче."
-                    log.warning("Yandex STT %s: %s", resp.status, body[:300])
+
+                    log.warning("Yandex STT no transcript, HTTP %s", resp.status)
         except Exception as e:
-            log.warning("Yandex STT ошибка: %s", e)
+            log.warning("Yandex STT ошибка: %s", type(e).__name__)
 
     if GROQ_API_KEY:
         form = aiohttp.FormData()
@@ -941,17 +953,15 @@ async def transcribe_voice(bot, file_id):
             async with aiohttp.ClientSession() as session:
                 async with session.post("https://api.groq.com/openai/v1/audio/transcriptions",
                     data=form, ssl=SSL_CTX, headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                    timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                    timeout=aiohttp.ClientTimeout(total=18)) as resp:
                     body = await resp.text()
-                    if resp.status == 200:
+                    if resp.status == 200 and body.strip():
                         return body.strip(), None
-                    log.warning("Groq STT %s: %s", resp.status, body[:300])
+                    log.warning("Groq STT no transcript, HTTP %s", resp.status)
         except Exception as e:
-            log.warning("Groq STT ошибка: %s", e)
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
-        if not GROQ_API_KEY:
-            return None, ("Голосовые пока выключены: добавь YANDEX_API_KEY и YANDEX_FOLDER_ID "
-                          "в переменные Render. Как резерв можно указать GROQ_API_KEY.")
+            log.warning("Groq STT ошибка: %s", type(e).__name__)
+    if not YANDEX_API_KEY and not GROQ_API_KEY:
+        return None, "Голосовые временно отключены. Напиши сумму текстом."
     return None, "Не удалось распознать голос. Попробуй ещё раз или введи текстом."
 
 
@@ -966,13 +976,17 @@ async def process_operation(m, text, typ, state=None):
     user = await get_user(uid)
     currency = user["currency"]
     categories = await get_categories(uid, typ)
-    wait = await m.answer("🤖 Определяю категорию и описание…")
-    try:
+    description = heuristic_description(text, amount, typ)
+    category = None
+    if typ == "expense" and description.lower() in {
+        "батон", "хлеб", "молоко", "продукты", "кофе", "чай", "пицца",
+        "такси", "метро", "автобус", "бензин", "аптека", "обед", "ужин",
+    }:
+        category = heuristic_category(text, [c["name"] for c in categories] + ["Другое"], typ)
+    if not category or category == "Другое":
         category, description = await asyncio.gather(
             ai_category(text, categories, typ),
             ai_description(text, typ))
-    finally:
-        await wait.delete()
     cat = next((c for c in categories if c["name"].lower() == category.lower()), None)
     if cat:
         txid = await save_transaction(uid, amount, currency, cat["id"], description, typ)
@@ -2272,7 +2286,10 @@ async def voice_handler(m: Message, state: FSMContext):
     typ = "income" if current == IncomeState.text.state else "expense"
     wait = await m.answer("🎙 Распознаю голос…")
     text, error = await transcribe_voice(m.bot, m.voice.file_id)
-    await wait.delete()
+    try:
+        await wait.delete()
+    except Exception as exc:
+        log.info("Voice status cleanup: %s", type(exc).__name__)
     if error:
         return await m.answer(error)
     await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
@@ -2449,11 +2466,28 @@ async def health(request):
 
 
 async def telegram_webhook(request):
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(supplied.encode(), WEBHOOK_SECRET.encode()):
+        return web.Response(status=403)
     bot = request.app["bot"]
     dp = request.app["dp"]
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
+    # Claim before dispatch, including simultaneous retries on different workers.
+    async with db_connect() as db:
+        cur = await db.execute("""INSERT INTO telegram_updates(update_id, received_at)
+            VALUES(?, ?) ON CONFLICT(update_id) DO NOTHING RETURNING update_id""",
+            (update.update_id, now()))
+        claimed = await cur.fetchone()
+        await db.commit()
+    if claimed is None:
+        log.info("Duplicate Telegram update %s skipped", update.update_id)
+        return web.Response(text="OK")
     await dp.feed_update(bot, update)
+    async with db_connect() as db:
+        await db.execute("UPDATE telegram_updates SET processed_at=? WHERE update_id=?",
+                         (now(), update.update_id))
+        await db.commit()
     return web.Response(text="OK")
 
 
@@ -2531,7 +2565,8 @@ async def main():
     asyncio.create_task(backup_loop(bot))
 
     if WEBHOOK_URL:
-        await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=False)
+        await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=False,
+                              secret_token=WEBHOOK_SECRET)
         app = web.Application()
         app["bot"] = bot
         app["dp"] = dp

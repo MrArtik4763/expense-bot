@@ -1,10 +1,11 @@
 import os
+import asyncio
 import subprocess
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
 
@@ -120,6 +121,40 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         bot.DB_PATH = self.old_path
         bot.USE_POSTGRES = self.old_postgres
         self.tempdir.cleanup()
+
+    async def test_repeated_delivery(self):
+        dp = AsyncMock()
+        req = SimpleNamespace(app={"bot": MagicMock(), "dp": dp}, headers={},
+                              json=AsyncMock(return_value={"update_id": 25}))
+        self.assertEqual((await bot.telegram_webhook(req)).status, 403)
+        req.headers["X-Telegram-Bot-Api-Secret-Token"] = bot.WEBHOOK_SECRET
+        await asyncio.gather(bot.telegram_webhook(req), bot.telegram_webhook(req))
+        dp.feed_update.assert_awaited_once()
+        req.json.return_value = {"update_id": 26}
+        await bot.telegram_webhook(req)
+        self.assertEqual(dp.feed_update.await_count, 2)
+
+    async def test_quick_expenses(self):
+        with patch.object(bot, "ai_llm", new=AsyncMock()) as llm:
+            for text, category in [("Батон 2,20", "Продукты"), ("Кофе 4", "Кафе и рестораны")]:
+                message = FakeMessage()
+                await bot.process_operation(message, text, "expense")
+                self.assertEqual(len(message.answers), 1)
+                self.assertIn(category, message.answers[0][0])
+            llm.assert_not_awaited()
+
+    async def test_empty_speechkit_fallback(self):
+        tg = AsyncMock()
+        tg.download_file.side_effect = lambda path, buf: buf.write(b"OggS")
+        with patch.multiple(bot, YANDEX_API_KEY="test", YANDEX_FOLDER_ID="", GROQ_API_KEY="test"), \
+                patch.object(bot.aiohttp, "ClientSession") as sessions:
+            client = MagicMock()
+            sessions.return_value.__aenter__.return_value = client
+            response = client.post.return_value.__aenter__.return_value
+            response.status = 200
+            response.text = AsyncMock(side_effect=['{"result":" "}', "Кофе 4"])
+            self.assertEqual(await bot.transcribe_voice(tg, "id"), ("Кофе 4", None))
+            self.assertNotIn("folderId", client.post.call_args_list[0].kwargs["params"])
 
     async def test_example_creates_exactly_three_transactions(self):
         message = FakeMessage()
