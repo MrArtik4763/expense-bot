@@ -149,6 +149,10 @@ _HUNDREDS = dict(zip("сто двести триста четыреста пят
 def normalize_voice_amount(text):
     """Normalize a trailing spoken price, including explicit rubles and kopecks."""
     text = text.strip().rstrip(".!?").strip()
+    # SpeechKit v1 emits "2 р 20 к" and "50 к" in normalized Russian text.
+    text = re.sub(r"(?<=\d)\s*р\.?(?=\s|$|\d)", " руб ", text, flags=re.I)
+    text = re.sub(r"(?<=\d)\s*к\.?$", " коп", text, flags=re.I)
+    text = re.sub(r"(?<=\d)(?=руб|коп)", " ", text, flags=re.I)
     text = re.sub(r"\b(руб(?:ль|ля|лей)?|коп(?:ейка|ейки|еек)?)\b[.,]?", r" \1 ", text, flags=re.I)
     text = re.sub(r"(?<=\d)₽", " руб ", text)
     text = re.sub(r"(?<=\d)\s+(?=руб)", " ", text, flags=re.I)
@@ -216,6 +220,10 @@ def operation_amount(text):
     """Never concatenate independent numbers or truncate fractional digits."""
     if re.search(r"(?:^|\s)[−-]\s*\d|(?:^|\s)[.,]\d", text):
         return None
+    if re.search(r"\d\s*к\.?\s*$", text, re.I):
+        return None  # Typed "к" can also mean thousands. Require an explicit unit.
+    if re.search(r"(?:\d|\s)коп(?:ейка|ейки|еек)?\.?\s*$", text, re.I):
+        text = normalize_voice_amount(text)
     amounts = re.findall(r"\d+(?:[.,]\d+)*", text)
     if len(amounts) != 1 or not re.fullmatch(r"\d{1,12}(?:[.,]\d{1,2})?", amounts[0]):
         return None
@@ -1257,6 +1265,8 @@ async def process_operation(m, text, typ, state=None, *, confirmed=None):
         uid, name, amount = confirmed
     else:
         uid = m.from_user.id
+        if re.search(r"(?:\d|\s)коп(?:ейка|ейки|еек)?\.?\s*$", text, re.I):
+            text = normalize_voice_amount(text)
         amount = operation_amount(text)
     if amount is None and re.search(r"\d", text):
         options = price_choices(text)
@@ -2968,12 +2978,17 @@ async def backup_loop(bot):
 
 
 async def build_postgres_backup():
-    """JSON-копия всех данных для ежедневного бэкапа в Telegram."""
-    result = {"version": 1, "database": "postgresql", "exported_at": now(), "tables": {}}
-    async with db_connect() as db:
-        for table, columns in TABLE_COLUMNS.items():
-            cur = await db.execute(f"SELECT {','.join(columns)} FROM {table}")
-            result["tables"][table] = [dict(zip(columns, row)) for row in await cur.fetchall()]
+    """Consistent business snapshot. Never export Telegram payloads or dialog drafts."""
+    result = {"version": 2, "database": "postgresql", "exported_at": now(), "tables": {}}
+    fields = {table: columns + tuple(f + "_minor" for f in money.FIELDS.get(table, ()))
+              for table, columns in TABLE_COLUMNS.items()}
+    fields.update(expense_batches=("txid", "batch"), recurring_runs=("rule_id", "due", "status"),
+                  recurring_anchors=("rule_id", "day_no"))
+    pool = await get_pg_pool()
+    async with pool.acquire() as db, db.transaction(isolation="repeatable_read", readonly=True):
+        for table, columns in fields.items():
+            rows = await db.fetch(f"SELECT {','.join(columns)} FROM {table}")
+            result["tables"][table] = [dict(row) for row in rows]
     return json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -3129,10 +3144,6 @@ async def main():
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
         log.info("Webhook server started on port %s", PORT)
-        if durable and YANDEX_API_KEY:
-            import speech_check
-            app_check = asyncio.create_task(speech_check.run(
-                pool, transcribe_audio, normalize_voice_amount, operation_amount, money.minor))
         await asyncio.Event().wait()
     else:
         await bot.delete_webhook(drop_pending_updates=False)

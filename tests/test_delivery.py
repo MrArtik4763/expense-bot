@@ -1,5 +1,6 @@
 """Integration tests create an isolated schema and never use DATABASE_URL."""
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -333,3 +334,15 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Нет курса", await bot.top_text(101))
             book = load_workbook(await bot.build_excel(101))
             self.assertEqual(book["По категориям"].max_row, 3)
+
+    async def test_v2_snapshot_excludes_queue(self):
+        await self.send(1, 1, "Батон 2,20\nКофе 4")
+        await self.q.step()
+        data = json.loads(await bot.build_postgres_backup())
+        self.assertEqual(data["version"], 2)
+        tables = data["tables"]
+        self.assertEqual(sum(r["amount_minor"] for r in tables["transactions"]), 620)
+        self.assertEqual(len(tables["expense_batches"]), 2)
+        self.assertIn("recurring_runs", tables)
+        self.assertNotIn("bot_jobs", tables)
+        self.assertNotIn("bot_dialogs", tables)
