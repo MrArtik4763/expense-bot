@@ -27,7 +27,11 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                                    YANDEX_API_KEY="", GROQ_API_KEY="")
         self.conf.start()
         self.addAsyncCleanup(self.cleanup_db)
-        await bot.init_db()
+        if self._testMethodName == "test_money_upgrade_rollback_and_reconciliation":
+            await bot.init_postgres()
+            await bot.money.migrate_pg(self.pool)
+        else:
+            await bot.init_db()
         await self.pool.execute(delivery.SCHEMA)
         self.tg = bot.Bot("123456:test")
         self.tg.session = AsyncMock()
@@ -243,3 +247,89 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         await bot.callback_handler(cb, AsyncMock())
         self.assertFalse(await bot.rule_rows(101, "expense"))
         self.assertEqual(await self.count(), 4)
+
+    async def test_v2_writes_legacy_compatibility_and_reopen(self):
+        await bot.ensure_user(101)
+        async with bot.db_connect() as db:
+            await db.write_price("UPDATE users SET {price}=? WHERE user_id=?",
+                                 (1234.56, 101), pos=0, field="initial_balance")
+            await db.write_price("UPDATE users SET salary_day=?,{price}=? WHERE user_id=?",
+                                 (25, 2100.01, 101), field="salary_amount")
+        await bot.init_db()
+        values = await self.pool.fetchrow("""SELECT initial_balance_minor,initial_balance,
+            salary_amount_minor,salary_amount FROM users WHERE user_id=101""")
+        self.assertEqual(tuple(values), (123456, 1234.56, 210001, 2100.01))
+        await self.pool.execute("UPDATE users SET initial_balance=1.99 WHERE user_id=101")
+        self.assertEqual(await self.pool.fetchval("SELECT initial_balance_minor FROM users"), 199)
+        with self.assertRaises(asyncpg.CheckViolationError):
+            await self.pool.execute("UPDATE users SET initial_balance=1.999 WHERE user_id=101")
+
+    async def test_group_cancel_checks_owner_and_current_amount(self):
+        await self.send(10, 10, "Кофе 4\nБатон 2,20")
+        while await self.q.step():
+            pass
+        await bot.save_transaction(101, 9, "BYN", None, "outside")
+        data = self.tg.session.call_args.args[1].reply_markup.inline_keyboard[1][0].callback_data
+        cb = AsyncMock()
+        cb.data = data
+        await bot.batch_action(cb, 202)
+        self.assertEqual(await self.count(), 3)
+        await bot.batch_action(cb, 101)
+        preview = cb.message.answer.call_args
+        self.assertIn("6,20", preview.args[0])
+        cb.data = preview.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await self.pool.execute("UPDATE transactions SET amount_minor=500 WHERE amount_minor=400")
+        await bot.batch_action(cb, 101)
+        self.assertEqual(await self.count(), 3)
+        current = cb.message.edit_text.call_args
+        self.assertIn("7,20", current.args[0])
+        cb.data = current.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await bot.batch_action(cb, 101)
+        await bot.batch_action(cb, 101)
+        self.assertEqual(await self.count(), 1)
+        self.assertEqual(await self.pool.fetchval("SELECT description FROM transactions"), "outside")
+
+    async def test_missed_dates_and_double_approval(self):
+        rid = await self.pool.fetchval("""INSERT INTO recurring
+            (user_id,amount_minor,currency,description,period,next_date)
+            VALUES(101,250,'BYN','test','month','2028-01-31') RETURNING id""")
+        tg = AsyncMock()
+        with patch.object(bot, "today", return_value="2028-03-31"):
+            await asyncio.gather(bot.process_recurring(tg), bot.process_recurring(tg))
+        self.assertEqual(await self.count(), 1)
+        self.assertEqual(await self.pool.fetchval("SELECT next_date FROM recurring"), "2028-04-30")
+        tg.send_message.assert_awaited_once()
+        cb = AsyncMock()
+        cb.data = f"miss_{rid}_view_0"
+        await bot.review_recurring(cb, 101)
+        args = cb.message.answer.call_args
+        self.assertIn("2028-02-29", args.args[0])
+        cb.data = args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await bot.review_recurring(cb, 202)
+        self.assertEqual(await self.count(), 1)
+        await asyncio.gather(bot.review_recurring(cb, 101), bot.review_recurring(cb, 101))
+        self.assertEqual(await self.count(), 3)
+        self.assertEqual(await self.pool.fetchval("SELECT SUM(amount_minor) FROM transactions"), 750)
+        self.assertIn("2028-04-30", (await bot.recurring_view(101))[0])
+
+    async def test_rates_and_excel_reconcile(self):
+        from openpyxl import load_workbook
+        cid = (await bot.get_categories(101))[0]["id"]
+        for code, amount in [("USD", .01), ("USD", .01), ("BYN", 1.01)]:
+            await bot.save_transaction(101, amount, code, cid, "=test")
+        with patch.object(bot, "get_rates", return_value={"USD": 2}):
+            report = await bot.stats_text(101, bot.today(), "Test")
+            self.assertIn("1,03", report)
+            self.assertIn("1 BYN = 2 USD", report)
+            book = load_workbook(await bot.build_excel(101))
+            self.assertEqual(book["По категориям"]["B2"].value, 1.03)
+            self.assertEqual(book["Операции"]["D2"].data_type, "s")
+            self.assertIn("Курсы", book.sheetnames)
+        with patch.object(bot, "get_rates", side_effect=TimeoutError()):
+            report = await bot.stats_text(101, bot.today(), "Test")
+            self.assertIn("0,02", report)
+            self.assertIn("1,01", report)
+            self.assertIn("Нет курса", await bot.comparison_text(101))
+            self.assertIn("Нет курса", await bot.top_text(101))
+            book = load_workbook(await bot.build_excel(101))
+            self.assertEqual(book["По категориям"].max_row, 3)

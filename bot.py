@@ -1,6 +1,7 @@
 import os
 import delivery
 import money
+from decimal import Decimal, ROUND_HALF_UP
 from delivery import receipt
 import re
 import io
@@ -19,7 +20,7 @@ import asyncpg
 import aiohttp
 import certifi
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
 from aiohttp import web
@@ -95,16 +96,20 @@ SAVINGS_KB = ReplyKeyboardMarkup(keyboard=[
 ], resize_keyboard=True)
 
 
+def local_now():
+    return datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
+
+
 def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return local_now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def today():
-    return datetime.now().strftime("%Y-%m-%d")
+    return local_now().strftime("%Y-%m-%d")
 
 
 def month_start(offset=0):
-    d = datetime.now().replace(day=1)
+    d = local_now().replace(day=1)
     y, m = d.year, d.month + offset
     while m < 1:
         m += 12
@@ -116,7 +121,7 @@ def month_start(offset=0):
 
 
 def prev_month_same_day():
-    d = datetime.now()
+    d = local_now()
     first = d.replace(day=1)
     prev_last = first - timedelta(days=1)
     return prev_last.replace(day=min(d.day, prev_last.day)).strftime("%Y-%m-%d")
@@ -138,9 +143,17 @@ _SPOKEN.update(одна=1, две=2)
 _TENS = dict(zip("двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split(), range(20, 100, 10)))
 
 
+_HUNDREDS = dict(zip("сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот".split(), range(100, 1000, 100)))
+
+
 def normalize_voice_amount(text):
     """Normalize a trailing spoken price, including explicit rubles and kopecks."""
     text = text.strip().rstrip(".!?").strip()
+    text = re.sub(r"\b(руб(?:ль|ля|лей)?|коп(?:ейка|ейки|еек)?)\b[.,]?", r" \1 ", text, flags=re.I)
+    text = re.sub(r"(?<=\d)₽", " руб ", text)
+    text = re.sub(r"(?<=\d)\s+(?=руб)", " ", text, flags=re.I)
+    text = re.sub(r"\bруб(?:ль|ля|лей)?\s+и\s+", "руб ", text, flags=re.I)
+    text = " ".join(text.split())
     tokens = text.split()
     if not tokens:
         return ""
@@ -155,8 +168,10 @@ def normalize_voice_amount(text):
             return ""
     if tokens and re.fullmatch(r"руб(?:ль|ля|лей)?", tokens[-1], re.I):
         tokens.pop()
+        if not tokens:
+            return ""
     elif kopecks is not None:
-        if tokens and (tokens[-1].isdigit() or tokens[-1].lower() in {*_SPOKEN, *_TENS}):
+        if tokens and (tokens[-1].isdigit() or tokens[-1].lower() in {*_SPOKEN, *_TENS, *_HUNDREDS}):
             return ""
         return " ".join(tokens + [f"0,{kopecks:02}"])
     elif re.search(r"\d+\s+\d{2}$", text):
@@ -183,12 +198,17 @@ def _pop_number(tokens):
     if word.isdecimal() and len(word) <= 12:
         tokens.pop()
         return int(word)
+    if word in _HUNDREDS:
+        tokens.pop()
+        return _HUNDREDS[word]
     if word not in _SPOKEN and word not in _TENS:
         return None
     tokens.pop()
     value = _SPOKEN.get(word, _TENS.get(word))
     if 0 < value < 10 and tokens and tokens[-1].lower() in _TENS:
         value += _TENS[tokens.pop().lower()]
+    if value and tokens and tokens[-1].lower() in _HUNDREDS:
+        value += _HUNDREDS[tokens.pop().lower()]
     return value
 
 
@@ -401,6 +421,7 @@ class Database:
         else:
             self._conn = await aiosqlite.connect(DB_PATH)
             self._conn.row_factory = aiosqlite.Row
+            await self._conn.execute("PRAGMA foreign_keys=ON")
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
@@ -449,6 +470,14 @@ class Database:
             rowcount = -1
         return DBCursor(rowcount=rowcount)
 
+    async def write_price(self, sql, params, pos=1, field="amount"):
+        # PostgreSQL writes integer cents. SQLite uses its generated mirror.
+        if USE_POSTGRES:
+            params = list(params)
+            params[pos] = money.minor(params[pos])
+            field += "_minor"
+        return await self.execute(sql.replace("{price}", field), params)
+
     async def executescript(self, script):
         if not USE_POSTGRES:
             await self._conn.executescript(script)
@@ -483,11 +512,26 @@ def db_connect():
     return Database()
 
 
+LEDGER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS expense_batches(
+    txid BIGINT PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+    batch TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS expense_batches_group ON expense_batches(batch);
+CREATE TABLE IF NOT EXISTS recurring_runs(
+    rule_id BIGINT NOT NULL REFERENCES recurring(id) ON DELETE CASCADE,
+    due TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(rule_id,due));
+CREATE TABLE IF NOT EXISTS recurring_anchors(
+    rule_id BIGINT PRIMARY KEY REFERENCES recurring(id) ON DELETE CASCADE, day_no INTEGER NOT NULL);
+"""
+
+
 async def init_db():
     if USE_POSTGRES:
         await init_postgres()
         await import_sqlite_if_empty()
         await money.migrate_pg(await get_pg_pool())
+        await money.activate_minor(await get_pg_pool())
+        await (await get_pg_pool()).execute(LEDGER_SCHEMA)
         log.info("PostgreSQL подключён: постоянное хранилище активно")
         return
     async with db_connect() as db:
@@ -541,6 +585,7 @@ async def init_db():
         except Exception:
             pass
         await money.migrate_sqlite(db)
+        await db.executescript(LEDGER_SCHEMA)
         await db.commit()
 
 
@@ -691,8 +736,8 @@ async def add_category(uid, name, typ="expense"):
 
 async def save_transaction(uid, amount, currency, category_id, description, typ="expense"):
     async with db_connect() as db:
-        cur = await db.execute("""INSERT INTO transactions
-            (user_id,amount,currency,category_id,description,type,created_at)
+        cur = await db.write_price("""INSERT INTO transactions
+            (user_id,{price},currency,category_id,description,type,created_at)
             VALUES(?,?,?,?,?,?,?)""", (uid, amount, currency, category_id, description, typ, now()))
         txid = cur.lastrowid
         await db.commit()
@@ -702,6 +747,7 @@ async def save_transaction(uid, amount, currency, category_id, description, typ=
 async def save_expense_batch(uid, items, currency):
     """Атомарно сохраняет позиции и создаёт отсутствующие категории."""
     saved = []
+    batch = secrets.token_hex(10)
     async with db_connect() as db:
         await db.execute("BEGIN")
         try:
@@ -718,12 +764,13 @@ async def save_expense_batch(uid, items, currency):
                         "INSERT INTO categories(user_id,name,type) VALUES(?,?,'expense')",
                         (uid, category))
                     category_ids[key] = cur.lastrowid
-                cur = await db.execute("""INSERT INTO transactions
-                    (user_id,amount,currency,category_id,description,type,created_at)
+                cur = await db.write_price("""INSERT INTO transactions
+                    (user_id,{price},currency,category_id,description,type,created_at)
                     VALUES(?,?,?,?,?,'expense',?)""",
                     (uid, item["amount"], currency, category_ids[key],
                      item["description"], created_at))
-                saved.append({**item, "id": cur.lastrowid, "category": category})
+                await db.execute("INSERT INTO expense_batches(txid,batch) VALUES(?,?)", (cur.lastrowid, batch))
+                saved.append({**item, "id": cur.lastrowid, "category": category, "batch": batch})
             await db.commit()
         except Exception:
             await db.rollback()
@@ -750,26 +797,53 @@ async def balance_totals(uid):
 async def get_rates(base):
     base = base.upper()
     cached = FX_CACHE.get(base)
-    if cached and cached[0] > datetime.now():
+    if cached and cached[0] > local_now():
         return cached[1]
     url = f"https://open.er-api.com/v6/latest/{base}"
     async with aiohttp.ClientSession() as session:
-        async with session.get(url, ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        async with session.get(url, ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=5)) as resp:
             data = await resp.json()
     if data.get("result") != "success":
         raise RuntimeError("Не удалось получить курсы валют")
     rates = data["rates"]
-    FX_CACHE[base] = (datetime.now() + timedelta(hours=6), rates)
+    stamp = data.get("time_last_update_unix")
+    date = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat() if stamp else None
+    FX_CACHE[base] = (local_now() + timedelta(hours=6), rates, date)
     return rates
 
 
-async def convert(amount, source, target):
-    if source == target:
-        return amount
-    rates = await get_rates(target)
-    if source not in rates:
-        raise ValueError(f"Нет курса {source}")
-    return amount / rates[source]
+class RateMissing(Exception):
+    pass
+
+
+class FxReport:
+    """One exchange-rate snapshot per base. Round once per operation."""
+    def __init__(self):
+        self.snapshots = {}
+        self.used = {}
+
+    async def cents(self, amount, source, target):
+        if source == target:
+            return money.minor(amount)
+        if target not in self.snapshots:
+            try:
+                self.snapshots[target] = await get_rates(target)
+            except Exception:
+                self.snapshots[target] = {}
+        factor = self.snapshots[target].get(source)
+        if not isinstance(factor, (float, int)) or not 0 < factor < 1e12:
+            raise RateMissing(f"Нет курса {source} → {target}. Итог не рассчитан.")
+        stamp = FX_CACHE.get(target, (None, None, None))[2]
+        date = stamp or f"запрос {today()}"
+        self.used[source, target] = f"1 {target} = {factor} {source} · {date}"
+        return int((Decimal(money.minor(amount)) / Decimal(str(factor))).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP))
+
+    async def value(self, amount, source, target):
+        return await self.cents(amount, source, target) / 100
+
+    def note(self):
+        return "\n\nКурс ExchangeRate-API\n" + "\n".join(self.used.values()) if self.used else ""
 
 
 async def get_goal(uid, goal_id):
@@ -850,8 +924,8 @@ async def record_savings(uid, goal_id, kind, amount):
             if kind == "take" and money.minor(amount) > money.minor(old):
                 await db.rollback()
                 return None, f"Нельзя снять больше, чем есть: {fmt(old, goal[2])}."
-            cur = await db.execute("""INSERT INTO savings_transactions
-                (user_id,amount,currency,kind,note,created_at,goal_id) VALUES(?,?,?,?,?,?,?)""",
+            cur = await db.write_price("""INSERT INTO savings_transactions
+                (user_id,{price},currency,kind,note,created_at,goal_id) VALUES(?,?,?,?,?,?,?)""",
                 (uid, amount, goal[2], kind, f"{goal[1]} {goal[0]}", now(), goal_id))
             txid = cur.lastrowid
             await db.commit()
@@ -1017,6 +1091,10 @@ async def transcribe_voice(bot, file_id):
     except Exception as exc:
         log.warning("Telegram voice download failed: %s", type(exc).__name__)
         return None, "Не удалось скачать голосовое. Отправь его ещё раз."
+    return await transcribe_audio(audio)
+
+
+async def transcribe_audio(audio, *, fallback=True):
     if not audio:
         return None, "Пустая запись. Запиши голосовое ещё раз."
     if len(audio) > 1_000_000:
@@ -1027,7 +1105,7 @@ async def transcribe_voice(bot, file_id):
         params = {"format": "oggopus", "lang": "ru-RU"}
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(YANDEX_STT_URL, params=params, data=audio,
+                async with session.post(YANDEX_STT_URL, params=params, data=audio, allow_redirects=False,
                     headers={"Authorization": f"Api-Key {YANDEX_API_KEY}",
                              "Content-Type": "application/octet-stream"},
                     ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=12)) as resp:
@@ -1041,7 +1119,7 @@ async def transcribe_voice(bot, file_id):
         except Exception as e:
             log.warning("Yandex STT ошибка: %s", type(e).__name__)
 
-    if GROQ_API_KEY:
+    if fallback and GROQ_API_KEY:
         form = aiohttp.FormData()
         form.add_field("file", audio, filename="voice.ogg", content_type="audio/ogg")
         form.add_field("model", GROQ_TRANSCRIPTION_MODEL)
@@ -1266,9 +1344,45 @@ async def process_expense_input(m, text, state=None):
                      f"· {html.escape(item['category'])}")
     kb = InlineKeyboardBuilder()
     kb.button(text="📋 Изменить или удалить", callback_data="page_recent_0")
+    kb.button(text="↩️ Отменить список", callback_data=f"batch_{saved[0]['batch']}_preview")
     kb.button(text="⚙️ Меню", callback_data="menu_main")
     kb.adjust(1)
     await receipt(m, "\n".join(lines), reply_markup=kb.as_markup())
+
+
+async def batch_action(c, uid):
+    _, batch, action = c.data.split("_")
+    if action == "keep":
+        return await receipt(c.message, "Список сохранён без изменений.", edit=True)
+    async with db_connect() as db:
+        await db.execute("BEGIN")
+        try:
+            sql = """SELECT t.id,t.amount_minor,t.currency,t.description,t.category_id
+                FROM transactions t JOIN expense_batches b ON b.txid=t.id
+                WHERE t.user_id=? AND b.batch=? AND t.type='expense' ORDER BY t.id"""
+            cur = await db.execute(sql + (" FOR UPDATE OF t" if USE_POSTGRES else ""), (uid, batch))
+            rows = [tuple(row) for row in await cur.fetchall()]
+            if not rows or len({r[2] for r in rows}) != 1:
+                await db.rollback()
+                return await c.message.answer("Список уже отменён или недоступен.")
+            tag = hmac.new(TOKEN.encode(), json.dumps([uid, batch, rows]).encode(), "sha256").hexdigest()[:16]
+            summary = f"{len(rows)} шт. на {fmt(sum(r[1] for r in rows)/100, rows[0][2])}"
+            confirmed = action == tag
+            if confirmed:
+                await db.execute("""DELETE FROM transactions WHERE user_id=? AND type='expense'
+                    AND id IN (SELECT txid FROM expense_batches WHERE batch=?)""", (uid, batch))
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    if confirmed:
+        return await receipt(c.message, f"↩️ Отменены расходы из списка · {summary}", edit=True)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Да, отменить", callback_data=f"batch_{batch}_{tag}")
+    kb.button(text="Оставить", callback_data=f"batch_{batch}_keep")
+    prefix = "" if action == "preview" else "Список изменился. Проверь новый итог.\n"
+    await receipt(c.message, f"{prefix}Отменить расходы из этого списка? {summary}",
+                  reply_markup=kb.as_markup(), edit=action != "preview")
 
 
 def tx_actions(txid, remember=None):
@@ -1308,51 +1422,42 @@ async def get_stats(uid, start, end=None):
 
 async def stats_text(uid, start, title):
     rows = await get_stats(uid, start)
-    user = await get_user(uid)
-    base = user["currency"]
-    expenses = defaultdict(float)
-    income = defaultdict(float)
-    cats = defaultdict(float)
-    daily = defaultdict(float)
-    for row in rows:
-        _, amount, cur, desc, typ, created, cat = row
+    base = (await get_user(uid))["currency"]
+    fx = FxReport()
+    sums, cats, daily, original = [defaultdict(int) for _ in range(4)]
+    missing = set()
+    for _, amount, cur, desc, typ, created, cat in rows:
+        original[typ, cur] += money.minor(amount)
         try:
-            converted = await convert(amount, cur, base)
-        except Exception:
+            cents = await fx.cents(amount, cur, base)
+        except RateMissing:
+            missing.add(cur)
             continue
+        sums[typ] += cents
         if typ == "expense":
-            expenses[cur] += amount
-            cats[cat or "Без категории"] += converted
-            daily[created[:10]] += converted
-        else:
-            income[cur] += amount
-    total_exp = sum(await asyncio.gather(
-        *(convert_safe(v, c, base) for c, v in expenses.items())))
-    total_inc = sum(await asyncio.gather(
-        *(convert_safe(v, c, base) for c, v in income.items())))
-    text = f"📊 <b>{title}</b>\n\n"
-    text += f"💸 Расходы: <b>{fmt(total_exp, base)}</b>\n"
-    text += f"💰 Доходы: <b>{fmt(total_inc, base)}</b>\n"
-    text += f"📈 Итог: <b>{fmt(total_inc-total_exp, base)}</b>\n\n"
+            cats[cat or "Без категории"] += cents
+            daily[created[:10]] += cents
+    text = f"📊 <b>{html.escape(title)}</b>\n\n"
+    if missing:
+        text += "Нет курса для " + ", ".join(sorted(missing)) + ". Показываю суммы отдельно.\n"
+        for (typ, cur), cents in sorted(original.items()):
+            text += f"{'Расходы' if typ == 'expense' else 'Доходы'} · {fmt(cents/100, cur)}\n"
+        return text
+    exp, inc = sums["expense"], sums["income"]
+    text += (f"💸 Расходы: <b>{fmt(exp/100, base)}</b>\n"
+             f"💰 Доходы: <b>{fmt(inc/100, base)}</b>\n"
+             f"📈 Итог: <b>{fmt((inc-exp)/100, base)}</b>\n\n")
     if cats:
         text += "<b>По категориям:</b>\n"
         maximum = max(cats.values())
-        for cat, value in sorted(cats.items(), key=lambda x: x[1], reverse=True):
-            pct = value / total_exp * 100 if total_exp else 0
-            text += f"{CAT_EMOJI.get(cat,'📂')} {cat}: {fmt(value,base)} ({pct:.0f}%)\n{bar(value,maximum)}\n"
+        for cat, value in sorted(cats.items(), key=lambda x: -x[1]):
+            pct = value / exp * 100 if exp else 0
+            text += f"{CAT_EMOJI.get(cat,'📂')} {html.escape(cat)}: {fmt(value/100,base)} ({pct:.0f}%)\n{bar(value,maximum)}\n"
     if daily:
         text += f"\nДинамика: {sparkline([daily[d] for d in sorted(daily)])}"
         if len(daily) > 1:
-            avg = total_exp / len(daily)
-            text += f"\nСредний расход в активный день: {fmt(avg,base)}"
-    return text
-
-
-async def convert_safe(amount, source, target):
-    try:
-        return await convert(amount, source, target)
-    except Exception:
-        return 0
+            text += f"\nСредний расход в активный день: {fmt(exp/100/len(daily),base)}"
+    return text + fx.note()
 
 
 async def comparison_text(uid):
@@ -1360,17 +1465,21 @@ async def comparison_text(uid):
     previous = await get_stats(uid, month_start(-1), month_start())
     user = await get_user(uid)
     base = user["currency"]
+    fx = FxReport()
     async def sums(rows):
         exp = inc = 0
         for r in rows:
-            val = await convert_safe(r[1], r[2], base)
+            val = await fx.cents(r[1], r[2], base)
             if r[4] == "expense":
                 exp += val
             else:
                 inc += val
-        return exp, inc
-    ce, ci = await sums(current)
-    pe, pi = await sums(previous)
+        return exp / 100, inc / 100
+    try:
+        ce, ci = await sums(current)
+        pe, pi = await sums(previous)
+    except RateMissing as exc:
+        return str(exc)
     def change(a, b):
         if b == 0:
             return "новые данные" if a else "без изменений"
@@ -1378,30 +1487,35 @@ async def comparison_text(uid):
     text = (f"📊 <b>{month_label(month_start()[:7])} vs {month_label(month_start(-1)[:7])}</b>\n\n"
             f"💸 Расходы: {fmt(ce,base)} / было {fmt(pe,base)} ({change(ce,pe)})\n"
             f"💰 Доходы: {fmt(ci,base)} / было {fmt(pi,base)} ({change(ci,pi)})\n\n")
-    days_now = max(1, datetime.now().day)
+    days_now = max(1, local_now().day)
     days_prev = max(1, (datetime.strptime(month_start(), "%Y-%m-%d")-timedelta(days=1)).day)
     text += (f"Средний расход в день:\n• сейчас: {fmt(ce/days_now,base)}\n"
              f"• прошлый месяц: {fmt(pe/days_prev,base)}")
-    return text
+    return text + fx.note()
 
 
 async def top_text(uid):
     rows = await get_stats(uid, month_start())
     user = await get_user(uid)
     base = user["currency"]
+    fx = FxReport()
     expenses = []
     for r in rows:
         if r[4] == "expense":
-            val = await convert_safe(r[1], r[2], base)
+            try:
+                val = await fx.value(r[1], r[2], base)
+            except RateMissing as exc:
+                return str(exc)
             expenses.append((val, r))
     expenses.sort(reverse=True, key=lambda x: x[0])
     text = "🏆 <b>Топ-10 трат месяца</b>\n\n"
     for i, (val, r) in enumerate(expenses[:10], 1):
-        text += f"{i}. {fmt(val,base)} — {r[3]}\n   {r[6] or 'Без категории'}, {r[5][8:10]}.{r[5][5:7]}\n"
-    return text if expenses else text + "Пока нет расходов."
+        text += f"{i}. {fmt(val,base)} — {html.escape(r[3] or '')}\n   {html.escape(r[6] or 'Без категории')}, {r[5][8:10]}.{r[5][5:7]}\n"
+    return text + fx.note() if expenses else text + "Пока нет расходов."
 
 
 async def build_chart(uid, start, title):
+    fx = FxReport()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1413,10 +1527,11 @@ async def build_chart(uid, start, title):
     for r in rows:
         if r[4] != "expense":
             continue
-        val = await convert_safe(r[1], r[2], base)
-        cats[r[6] or "Без категории"] += val
-        daily[r[5][:10]] += val
-    if not cats:
+        val = await fx.value(r[1], r[2], base)
+        key = r[6] or "Без категории"
+        cats[key] = money.total((cats[key], val))
+        daily[r[5][:10]] = money.total((daily[r[5][:10]], val))
+    if not cats or not any(cats.values()):
         return None
     fig, axes = plt.subplots(1, 2, figsize=(13, 6))
     labels = list(cats.keys())
@@ -1429,7 +1544,7 @@ async def build_chart(uid, start, title):
     axes[1].set_ylabel(base)
     axes[1].tick_params(axis="x", rotation=45)
     axes[1].grid(alpha=.25)
-    fig.suptitle(title)
+    fig.suptitle(title + fx.note())
     fig.tight_layout()
     out = io.BytesIO()
     fig.savefig(out, format="png", dpi=150)
@@ -1439,27 +1554,29 @@ async def build_chart(uid, start, title):
 
 
 async def build_savings_charts(uid):
+    fx = FxReport()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     goals, legacy = await savings_by_goals(uid)
     async with db_connect() as db:
-        cur = await db.execute("""SELECT amount,kind,created_at FROM savings_transactions
-            WHERE user_id=? ORDER BY id""", (uid,))
+        cur = await db.execute("""SELECT amount,kind,created_at,currency FROM savings_transactions
+            WHERE user_id=? ORDER BY created_at,id""", (uid,))
         operations = await cur.fetchall()
         cur = await db.execute("SELECT currency FROM users WHERE user_id=?", (uid,))
         row = await cur.fetchone()
     base = row[0] if row else "BYN"
     goal_values = {}
     for gid, name, emoji, currency, amount in goals:
-        goal_values[f"{emoji} {name}"] = await convert_safe(amount, currency, base)
+        goal_values[f"{emoji} {name}"] = await fx.value(amount, currency, base)
     for i, (currency, amount) in enumerate(legacy):
-        goal_values["📦 Без цели" if i == 0 else f"📦 Без цели {i+1}"] = await convert_safe(amount, currency, base)
+        goal_values["📦 Без цели" if i == 0 else f"📦 Без цели {i+1}"] = await fx.value(amount, currency, base)
     goal_values = {name: amount for name, amount in goal_values.items() if abs(amount) > .005}
     daily = defaultdict(float)
     running = 0.0
-    for amount, kind, created in operations:
-        running += amount if kind == "add" else -amount
+    for amount, kind, created, currency in operations:
+        val = await fx.value(amount, currency, base)
+        running = money.total((running, val if kind == "add" else -val))
         daily[created[:10]] = running
     if not goal_values and not daily:
         return None
@@ -1488,7 +1605,7 @@ async def build_savings_charts(uid):
     else:
         axes[1].text(.5, .5, "Нет операций", ha="center", va="center")
         axes[1].axis("off")
-    fig.suptitle("Накопления: разные валюты в основной валюте по актуальному курсу")
+    fig.suptitle("Накопления · " + base + fx.note())
     fig.tight_layout()
     out = io.BytesIO()
     fig.savefig(out, format="png", dpi=150)
@@ -1502,6 +1619,15 @@ async def build_excel(uid, savings_only=False):
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.chart import PieChart, BarChart, Reference
     wb = Workbook()
+    fx = FxReport()
+    missing = set()
+
+    async def equivalent(amount, currency):
+        try:
+            return await fx.value(amount, currency, base)
+        except RateMissing as exc:
+            missing.add(str(exc))
+            return None
     ws = wb.active
     ws.title = "Операции" if not savings_only else "Накопления"
     user = await get_user(uid)
@@ -1522,10 +1648,10 @@ async def build_excel(uid, savings_only=False):
             goal_sheet.append(["Цель", "Валюта", "Остаток", f"Эквивалент, {base}"])
             for gid, name, emoji, currency, amount in goals:
                 goal_sheet.append([f"{emoji} {name}", currency, amount,
-                                   await convert_safe(amount, currency, base)])
+                                   await equivalent(amount, currency)])
             for currency, amount in legacy:
                 goal_sheet.append(["📦 Без цели", currency, amount,
-                                   await convert_safe(amount, currency, base)])
+                                   await equivalent(amount, currency)])
             totals = wb.create_sheet("Остатки по валютам")
             totals.append(["Валюта", "Остаток"])
             for currency, amount in (await savings_totals(uid)).items():
@@ -1539,15 +1665,24 @@ async def build_excel(uid, savings_only=False):
             ws.append(["ID", "Дата", "Тип", "Описание", "Категория", "Сумма", "Валюта"])
             for r in rows:
                 ws.append([r[0], r[1], "Доход" if r[2] == "income" else "Расход", r[3], r[4], r[5], r[6]])
-            cats = defaultdict(float)
+            cats, by_currency = defaultdict(int), defaultdict(int)
             for r in rows:
                 if r[2] == "expense":
-                    cats[r[4] or "Без категории"] += await convert_safe(r[5], r[6], base)
+                    name = r[4] or "Без категории"
+                    by_currency[name, r[6]] += money.minor(r[5])
+                    val = await equivalent(r[5], r[6])
+                    if val is not None:
+                        cats[name] += money.minor(val)
             summary = wb.create_sheet("По категориям")
-            summary.append(["Категория", f"Сумма, {base}"])
-            for name, amount in sorted(cats.items(), key=lambda x: x[1], reverse=True):
-                summary.append([name, amount])
-            if cats:
+            if missing:
+                summary.append(["Категория", "Сумма", "Валюта"])
+                for (name, code), cents in sorted(by_currency.items()):
+                    summary.append([name, cents / 100, code])
+            else:
+                summary.append(["Категория", f"Сумма, {base}"])
+                for name, cents in sorted(cats.items(), key=lambda x: -x[1]):
+                    summary.append([name, cents / 100])
+            if not missing and any(cats.values()):
                 chart = PieChart()
                 chart.title = "Расходы по категориям"
                 chart.add_data(Reference(summary, min_col=2, min_row=1, max_row=summary.max_row), titles_from_data=True)
@@ -1564,7 +1699,17 @@ async def build_excel(uid, savings_only=False):
                 initial = user["initial_balance"] if cur_name == user["initial_currency"] else 0
                 balances.append([cur_name, initial, inc, exp, money.total([initial, inc, -exp])])
             sheets_to_style = [ws, summary, balances]
+    if fx.used or missing:
+        rates = wb.create_sheet("Курсы")
+        rates.append(["ExchangeRate-API · курс на дату расчёта"])
+        for note in [*fx.used.values(), *sorted(missing)]:
+            rates.append([note])
+        sheets_to_style.append(rates)
     for sheet in sheets_to_style:
+        for row in sheet.iter_rows():
+            for value in row:
+                if value.data_type == "f":
+                    value.data_type = "s"
         for cell in sheet[1]:
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor="4285F4")
@@ -1670,16 +1815,19 @@ async def savings_history_view(uid, page=0):
 
 async def recurring_view(uid, page=0):
     async with db_connect() as db:
-        cur = await db.execute("""SELECT id,amount,currency,description,period,next_date,active
+        cur = await db.execute("""SELECT id,amount,currency,description,period,next_date,active,
+            (SELECT COUNT(*) FROM recurring_runs WHERE rule_id=recurring.id AND status='pending')
             FROM recurring WHERE user_id=? ORDER BY id DESC""", (uid,))
         rows = await cur.fetchall()
     visible, page, pages = page_parts(rows, page)
     text = f"🔁 <b>Регулярные расходы · {page+1}/{pages}</b>\n\n"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="➕ Добавить", callback_data="recur_add"))
-    for rid, amount, cur, desc, period, next_date, active in visible:
+    for rid, amount, cur, desc, period, next_date, active, pending in visible:
         text += (f"{html.escape(desc)} — {fmt(amount,cur)}\n{RECUR_PERIODS.get(period,period)}, "
                  f"следующий {next_date}\n\n")
+        if pending:
+            kb.row(InlineKeyboardButton(text=f"Проверить #{rid} · {pending} дат", callback_data=f"miss_{rid}_view_0"))
         kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{rid}", callback_data=f"delrecur_{rid}"))
     if not rows:
         text += "Список пуст."
@@ -1764,15 +1912,22 @@ async def budgets_view(uid, page=0):
     text = f"🎯 <b>Бюджеты на месяц · {page+1}/{pages}</b>\n\n"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="➕ Установить или изменить", callback_data="budget_cats_0"))
+    fx = FxReport()
     for bid, amount, cur, name in visible:
-        spent = sum([await convert_safe(r[1], r[2], cur) for r in stats if r[4] == "expense" and r[6] == name])
-        text += f"{html.escape(name or 'Без категории')}: {fmt(spent,cur)} / {fmt(amount,cur)}\n"
-        text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
+        text += f"{html.escape(name or 'Без категории')} · лимит {fmt(amount,cur)}\n"
+        try:
+            spent = sum([await fx.cents(r[1], r[2], cur) for r in stats
+                         if r[4] == "expense" and r[6] == name]) / 100
+            text += f"Потрачено {fmt(spent,cur)}\n"
+            if amount > 0:
+                text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
+        except RateMissing as exc:
+            text += f"{exc}\n\n"
         kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{bid}", callback_data=f"delbudget_{bid}"))
     if not budgets:
         text += "Бюджеты пока не установлены."
     add_pager(kb, "budgets", page, pages)
-    return text, kb.as_markup()
+    return text + fx.note(), kb.as_markup()
 
 
 async def budget_categories_view(uid, page=0):
@@ -2006,8 +2161,12 @@ async def savings_history(m: Message):
 async def savings_charts(m: Message, uid=None):
     uid = uid or m.from_user.id
     wait = await m.answer("📈 Строю диаграммы…")
-    chart = await build_savings_charts(uid)
-    await wait.delete()
+    try:
+        chart = await build_savings_charts(uid)
+    except RateMissing as exc:
+        return await m.answer(str(exc))
+    finally:
+        await wait.delete()
     if not chart:
         return await m.answer("Пока нет накоплений для диаграммы.", reply_markup=savings_inline_kb())
     await m.answer_photo(BufferedInputFile(chart.read(), filename="savings.png"),
@@ -2199,6 +2358,10 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
     data = c.data
     uid = c.from_user.id
     await answer_callback(c)
+    if data.startswith("miss_"):
+        return await review_recurring(c, uid)
+    if data.startswith("batch_"):
+        return await batch_action(c, uid)
     if data.startswith("remember_"):
         _, txid, tag = data.split("_")
         if not await remember_category(uid, int(txid), tag):
@@ -2346,7 +2509,7 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         if action == "day":
             return await c.message.answer(await stats_text(uid, today(), "Сегодня"))
         if action == "week":
-            start = (datetime.now()-timedelta(days=7)).strftime("%Y-%m-%d")
+            start = (local_now()-timedelta(days=7)).strftime("%Y-%m-%d")
             return await c.message.answer(await stats_text(uid, start, "Последние 7 дней"))
         if action == "month":
             return await c.message.answer(await stats_text(uid, month_start(), month_label(month_start()[:7])))
@@ -2360,8 +2523,12 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
             return await cmd_export(c.message, uid)
         if action == "charts":
             wait = await c.message.answer("📈 Строю графики…")
-            chart = await build_chart(uid, month_start(), month_label(month_start()[:7]))
-            await wait.delete()
+            try:
+                chart = await build_chart(uid, month_start(), month_label(month_start()[:7]))
+            except RateMissing as exc:
+                return await c.message.answer(str(exc))
+            finally:
+                await wait.delete()
             if chart:
                 return await c.message.answer_photo(BufferedInputFile(chart.read(), filename="stats.png"))
             return await c.message.answer("Пока нет расходов для графика.")
@@ -2441,7 +2608,7 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         if cid is None:
             cid = await add_category(uid, cat, "expense")
         async with db_connect() as db:
-            await db.execute("""INSERT INTO recurring(user_id,amount,currency,category_id,description,period,next_date)
+            await db.write_price("""INSERT INTO recurring(user_id,{price},currency,category_id,description,period,next_date)
                 VALUES(?,?,?,?,?,?,?)""", (uid, amount, fsm["currency"], cid, desc, period, today()))
             await db.commit()
         await state.clear()
@@ -2456,8 +2623,8 @@ async def onboard_balance(m: Message, state: FSMContext):
         return await m.answer("Введи число, например 1500 или 0")
     user = await get_user(m.from_user.id)
     async with db_connect() as db:
-        await db.execute("UPDATE users SET initial_balance=?,initial_currency=? WHERE user_id=?",
-                         (amount, user["currency"], m.from_user.id))
+        await db.write_price("UPDATE users SET {price}=?,initial_currency=? WHERE user_id=?",
+                         (amount, user["currency"], m.from_user.id), pos=0, field="initial_balance")
         await db.commit()
     await state.clear()
     await receipt(m, f"✅ Начальный баланс: {fmt(amount,user['currency'])}\nТеперь можно добавлять операции.",
@@ -2513,8 +2680,8 @@ async def edit_text(m: Message, state: FSMContext):
         return await m.answer("Операция уже удалена.")
     desc = tx[3] if not re.search(r"[а-яёa-z]", m.text, re.I) else heuristic_description(m.text, amount, tx[4])
     async with db_connect() as db:
-        await db.execute("UPDATE transactions SET amount=?,description=? WHERE id=? AND user_id=?",
-                         (amount, desc, txid, m.from_user.id))
+        await db.write_price("UPDATE transactions SET {price}=?,description=? WHERE id=? AND user_id=?",
+                         (amount, desc, txid, m.from_user.id), pos=0, field="amount")
         await db.commit()
     await state.clear()
     await receipt(m, f"✏️ Операция #{txid} изменена: {fmt(amount, tx[2])} — {html.escape(desc or '')}",
@@ -2532,10 +2699,10 @@ async def budget_amount(m: Message, state: FSMContext):
                                (m.from_user.id, fsm["category_id"]))
         row = await cur.fetchone()
         if row:
-            await db.execute("UPDATE budgets SET amount=?,currency=? WHERE id=?", (amount, user["currency"], row[0]))
+            await db.write_price("UPDATE budgets SET {price}=?,currency=? WHERE id=?", (amount, user["currency"], row[0]), pos=0, field="amount")
         else:
-            await db.execute("INSERT INTO budgets(user_id,category_id,amount,currency) VALUES(?,?,?,?)",
-                             (m.from_user.id, fsm["category_id"], amount, user["currency"]))
+            await db.write_price("INSERT INTO budgets(user_id,category_id,{price},currency) VALUES(?,?,?,?)",
+                             (m.from_user.id, fsm["category_id"], amount, user["currency"]), pos=2)
         await db.commit()
     await state.clear()
     await receipt(m, f"🎯 Бюджет установлен: {fmt(amount,user['currency'])} в месяц.")
@@ -2555,8 +2722,8 @@ async def recur_text(m: Message, state: FSMContext):
         except (ValueError, IndexError):
             return await m.answer("Пример: «25 2500» — день и сумма.")
         async with db_connect() as db:
-            await db.execute("UPDATE users SET salary_day=?,salary_amount=? WHERE user_id=?",
-                             (day, amount, m.from_user.id))
+            await db.write_price("UPDATE users SET salary_day=?,{price}=? WHERE user_id=?",
+                             (day, amount, m.from_user.id), pos=1, field="salary_amount")
             await db.commit()
         await state.clear()
         return await receipt(m, f"💼 Зарплата: {day} числа, {fmt(amount, (await get_user(m.from_user.id))['currency'])}. Напомню в этот день.")
@@ -2633,7 +2800,7 @@ async def scheduler(bot):
     last_minute = None
     while True:
         try:
-            current = datetime.now()
+            current = local_now()
             minute = current.strftime("%Y-%m-%d %H:%M")
             if minute != last_minute:
                 last_minute = minute
@@ -2644,7 +2811,7 @@ async def scheduler(bot):
         await asyncio.sleep(20)
 
 
-def next_recurring_date(value, period):
+def next_recurring_date(value, period, anchor=None):
     d = datetime.strptime(value, "%Y-%m-%d")
     if period == "day":
         d += timedelta(days=1)
@@ -2654,52 +2821,115 @@ def next_recurring_date(value, period):
         month = d.month + 1
         year = d.year + (month - 1) // 12
         month = (month - 1) % 12 + 1
-        d = d.replace(year=year, month=month, day=min(d.day, monthrange(year, month)[1]))
+        d = d.replace(year=year, month=month, day=min(anchor or d.day, monthrange(year, month)[1]))
     elif period == "year":
         year = d.year + 1
-        d = d.replace(year=year, day=min(d.day, monthrange(year, d.month)[1]))
+        d = d.replace(year=year, day=min(anchor or d.day, monthrange(year, d.month)[1]))
     else:
         raise ValueError(f"Неизвестный период: {period}")
     return d.strftime("%Y-%m-%d")
 
 
-async def process_recurring(bot):
+async def review_recurring(c, uid):
+    _, rid, choice, tag = c.data.split("_")
+    rid = int(rid)
     async with db_connect() as db:
-        cur = await db.execute("""SELECT id,user_id,amount,currency,category_id,description,period,next_date
-            FROM recurring WHERE active=1 AND next_date<=? ORDER BY id""", (today(),))
-        rows = await cur.fetchall()
-    for rid, uid, amount, cur_name, cid, desc, period, next_date in rows:
+        await db.execute("BEGIN")
         try:
-            # Пропускаем все просроченные даты разом: иначе правило,
-            # пропущенное пока бот был выключен, срабатывает каждую минуту,
-            # пока не «догонит» сегодняшний день — это и был бесконечный спам.
-            following_date = next_recurring_date(next_date, period)
-            while following_date <= today():
-                following_date = next_recurring_date(following_date, period)
-        except ValueError:
-            log.exception("Некорректная дата регулярного расхода #%s", rid)
-            continue
+            sql = """SELECT amount_minor,currency,category_id,description FROM recurring
+                     WHERE id=? AND user_id=? AND active=1"""
+            row = await (await db.execute(sql + (" FOR UPDATE" if USE_POSTGRES else ""), (rid, uid))).fetchone()
+            dates = [r[0] for r in await (await db.execute("""SELECT due FROM recurring_runs
+                WHERE rule_id=? AND status='pending' ORDER BY due LIMIT 20""", (rid,))).fetchall()]
+            if not row or not dates:
+                await db.rollback()
+                return await c.message.answer("Неподтверждённых дат нет.")
+            cents, currency, cid, desc = row
+            key = hmac.new(TOKEN.encode(), json.dumps([uid, rid, list(row), dates]).encode(),
+                           "sha256").hexdigest()[:16]
+            apply = choice in ("save", "skip") and tag == key
+            if apply:
+                for date in dates:
+                    result = await db.execute("""UPDATE recurring_runs SET status=?
+                        WHERE rule_id=? AND due=? AND status='pending'""",
+                        ("posted" if choice == "save" else "skipped", rid, date))
+                    if result.rowcount != 1:
+                        raise RuntimeError("Concurrent recurring review")
+                    if choice == "save":
+                        await db.write_price("""INSERT INTO transactions
+                            (user_id,{price},currency,category_id,description,type,created_at)
+                            VALUES(?,?,?,?,?,'expense',?)""", (uid, cents/100, currency, cid, desc, date+" 12:00:00"))
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    label = f"{html.escape(desc)} · {len(dates)} шт. · {fmt(cents*len(dates)/100, currency)}"
+    kb = InlineKeyboardBuilder()
+    if apply:
+        verb = "Добавлено" if choice == "save" else "Пропущено"
+        kb.button(text="К расписанию", callback_data="page_recur_0")
+        return await receipt(c.message, f"{verb} · {label}", edit=True, reply_markup=kb.as_markup())
+    kb.button(text="Добавить за эти даты", callback_data=f"miss_{rid}_save_{key}")
+    kb.button(text="Пропустить эти даты", callback_data=f"miss_{rid}_skip_{key}")
+    kb.adjust(1)
+    await receipt(c.message, f"Пропущенные расходы · {label}\n{', '.join(dates)}\n"
+                  "Показано до 20 дат. Остальные доступны в расписании.",
+                  reply_markup=kb.as_markup(), edit=choice != "view")
+
+
+async def process_recurring(bot):
+    day = today()
+    async with db_connect() as db:
+        rows = await (await db.execute("""SELECT id,user_id,amount_minor,currency,category_id,
+            description,period,next_date FROM recurring WHERE active=1 AND next_date<=? ORDER BY id""",
+            (day,))).fetchall()
+    for rid, uid, cents, currency, cid, desc, period, first in rows:
         async with db_connect() as db:
             await db.execute("BEGIN")
             try:
-                # Условный UPDATE блокирует повторную обработку после сбоя или из второго процесса.
-                cur = await db.execute("""UPDATE recurring SET next_date=?
-                    WHERE id=? AND next_date=? AND active=1""", (following_date, rid, next_date))
+                # The conditional update claims this schedule even with overlapping deployments.
+                cur = await db.execute("""UPDATE recurring SET next_date=next_date
+                    WHERE id=? AND next_date=? AND active=1""", (rid, first))
                 if cur.rowcount != 1:
                     await db.rollback()
                     continue
-                await db.execute("""INSERT INTO transactions
-                    (user_id,amount,currency,category_id,description,type,created_at)
-                    VALUES(?,?,?,?,?,'expense',?)""", (uid, amount, cur_name, cid, desc, now()))
+                await db.execute("""INSERT INTO recurring_anchors(rule_id,day_no) VALUES(?,?)
+                    ON CONFLICT(rule_id) DO NOTHING""", (rid, int(first[-2:])))
+                anchor = (await (await db.execute("SELECT day_no FROM recurring_anchors WHERE rule_id=?",
+                                                (rid,))).fetchone())[0]
+                due, missed, posted = first, 0, False
+                while due <= day:
+                    stamp = await db.execute("""INSERT INTO recurring_runs(rule_id,due,status)
+                        VALUES(?,?,?) ON CONFLICT(rule_id,due) DO NOTHING""",
+                        (rid, due, "posted" if due == day else "pending"))
+                    if stamp.rowcount == 1:
+                        if due == day:
+                            await db.write_price("""INSERT INTO transactions
+                                (user_id,{price},currency,category_id,description,type,created_at)
+                                VALUES(?,?,?,?,?,'expense',?)""", (uid, cents/100, currency, cid, desc, now()))
+                            posted = True
+                        else:
+                            missed += 1
+                    due = next_recurring_date(due, period, anchor)
+                await db.execute("UPDATE recurring SET next_date=? WHERE id=?", (due, rid))
                 await db.commit()
             except Exception:
                 await db.rollback()
                 log.exception("Регулярный расход #%s", rid)
                 continue
+        if not posted and not missed:
+            continue
+        note = f"🔁 {html.escape(desc)} · {fmt(cents/100,currency)}"
+        if posted:
+            note += "\nСегодняшний расход добавлен."
+        kb = InlineKeyboardBuilder()
+        if missed:
+            note += f"\nПропущено дат: {missed}. За них пока ничего не записано."
+            kb.button(text="Проверить даты", callback_data=f"miss_{rid}_view_0")
         try:
-            await bot.send_message(uid, f"🔁 Добавлен регулярный расход: {html.escape(desc)} — {fmt(amount,cur_name)}")
-        except Exception:
-            pass
+            await bot.send_message(uid, note, reply_markup=kb.as_markup() if missed else None)
+        except Exception as exc:
+            log.warning("Recurring notification %s: %s", rid, type(exc).__name__)
 
 
 async def process_reminders(bot, current):
@@ -2899,6 +3129,10 @@ async def main():
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
         log.info("Webhook server started on port %s", PORT)
+        if durable and YANDEX_API_KEY:
+            import speech_check
+            app_check = asyncio.create_task(speech_check.run(
+                pool, transcribe_audio, normalize_voice_amount, operation_amount, money.minor))
         await asyncio.Event().wait()
     else:
         await bot.delete_webhook(drop_pending_updates=False)

@@ -125,11 +125,12 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
     def test_spoken_prices(self):
         for phrase, price in [("Кофе четыре рубля.", 4), ("батон два рубля двадцать копеек", 2.2),
                               ("такси двадцать один рубль пять копеек", 21.05),
-                              ("пакет 50 копеек", .5), ("чай 3 75", 3.75)]:
+                              ("пакет 50 копеек", .5), ("чай 3 75", 3.75), ("чашка сто двадцать рублей", 120),
+                              ("батон 2 руб. 20 коп.", 2.20)]:
             self.assertEqual(bot.operation_amount(bot.normalize_voice_amount(phrase)), price, phrase)
 
     def test_incomplete_voice_price(self):
-        for phrase in ("четыре рубля пятьдесят", "чашка сто двадцать рублей", "кофе два 20 копеек"):
+        for phrase in ("четыре рубля пятьдесят", "чашка сто сто двадцать рублей", "кофе два 20 копеек"):
             self.assertIsNone(bot.operation_amount(bot.normalize_voice_amount(phrase)))
 
     async def test_ambiguous_prices_do_not_save(self):

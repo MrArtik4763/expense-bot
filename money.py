@@ -57,3 +57,43 @@ async def migrate_sqlite(db):
             if field + "_minor" not in columns:
                 await db.execute(f"""ALTER TABLE {table} ADD COLUMN {field}_minor INTEGER
                     GENERATED ALWAYS AS (CAST(ROUND({field} * 100) AS INTEGER)) VIRTUAL""")
+
+
+async def activate_minor(pool):
+    """Make cents writable. Mirror old columns for existing readers and rolling deploys."""
+    async with pool.acquire() as db, db.transaction():
+        await db.execute("SET LOCAL lock_timeout='5s'")
+        await db.execute("SELECT pg_advisory_xact_lock(726542841)")
+        if await db.fetchval("SELECT 1 FROM bot_migrations WHERE name='minor_v2'"):
+            return
+        await db.execute("LOCK TABLE " + ",".join(FIELDS) + " IN ACCESS EXCLUSIVE MODE")
+        statements = []
+        for table, fields in FIELDS.items():
+            body = []
+            for field in fields:
+                cents = field + "_minor"
+                statements.append(f"""
+                    ALTER TABLE {table} ALTER COLUMN {cents} DROP EXPRESSION;
+                    ALTER TABLE {table} ADD CONSTRAINT {cents}_consistent CHECK (
+                        {field}::numeric IS NOT DISTINCT FROM {cents}::numeric / 100);
+                """)
+                body.append(f"""
+                    IF (TG_OP='INSERT' AND NEW.{cents} IS NOT NULL)
+                       OR (TG_OP='UPDATE' AND NEW.{cents} IS DISTINCT FROM OLD.{cents}) THEN
+                        NEW.{field} := NEW.{cents}::numeric / 100;
+                    ELSIF TG_OP='INSERT' OR NEW.{field} IS DISTINCT FROM OLD.{field} THEN
+                        NEW.{cents} := round(NEW.{field}::numeric * 100)::bigint;
+                    END IF;
+                """)
+            statements.append(f"""
+                CREATE FUNCTION bot_money_{table}() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    {''.join(body)}
+                    RETURN NEW;
+                END; $$;
+                CREATE TRIGGER bot_money_sync BEFORE INSERT OR UPDATE ON {table}
+                    FOR EACH ROW EXECUTE FUNCTION bot_money_{table}();
+            """)
+        await db.execute("".join(statements))
+        await db.execute("INSERT INTO bot_migrations(name) VALUES('minor_v2')")
+    log.info("minor_v2: integer writes active, compatibility checks passed")
