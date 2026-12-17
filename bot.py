@@ -368,9 +368,8 @@ class Database:
         if not USE_POSTGRES:
             await self._conn.executescript(script)
             return
-        for statement in script.split(";"):
-            if statement.strip():
-                await self._conn.execute(statement)
+        # Static schema only. asyncpg accepts multiple commands without parameters.
+        await self._conn.execute(script)
 
     async def commit(self):
         if not USE_POSTGRES:
@@ -486,16 +485,16 @@ async def init_postgres():
         CREATE INDEX IF NOT EXISTS idx_savings_user ON savings_transactions(user_id, id);
         CREATE INDEX IF NOT EXISTS idx_goals_user ON savings_goals(user_id, id);
         CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, id);
+        ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS initial_balance DOUBLE PRECISION DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS initial_currency TEXT DEFAULT 'BYN',
+            ADD COLUMN IF NOT EXISTS salary_day INTEGER,
+            ADD COLUMN IF NOT EXISTS salary_amount DOUBLE PRECISION,
+            ADD COLUMN IF NOT EXISTS digest TEXT DEFAULT 'off',
+            ADD COLUMN IF NOT EXISTS digest_time TEXT DEFAULT '21:00',
+            ADD COLUMN IF NOT EXISTS last_digest TEXT;
+        ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS goal_id INTEGER;
         """)
-        for col, definition in [("initial_balance", "DOUBLE PRECISION DEFAULT 0"),
-                                ("initial_currency", "TEXT DEFAULT 'BYN'"),
-                                ("salary_day", "INTEGER"),
-                                ("salary_amount", "DOUBLE PRECISION"),
-                                ("digest", "TEXT DEFAULT 'off'"),
-                                ("digest_time", "TEXT DEFAULT '21:00'"),
-                                ("last_digest", "TEXT")]:
-            await db.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {definition}")
-        await db.execute("ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS goal_id INTEGER")
 
 
 async def import_sqlite_if_empty():
@@ -972,10 +971,17 @@ async def process_operation(m, text, typ, state=None):
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
         return
     uid = m.from_user.id
-    await ensure_user(uid)
-    user = await get_user(uid)
-    currency = user["currency"]
-    categories = await get_categories(uid, typ)
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT u.currency, c.id, c.name FROM users u
+            JOIN categories c ON c.user_id=u.user_id
+            WHERE u.user_id=? AND c.type=? ORDER BY c.name""", (uid, typ))
+        rows = await cur.fetchall()
+    if rows:
+        currency = rows[0][0]
+        categories = [{"id": row[1], "name": row[2]} for row in rows]
+    else:
+        categories = await get_categories(uid, typ)
+        currency = (await get_user(uid))["currency"]
     description = heuristic_description(text, amount, typ)
     category = None
     if typ == "expense" and description.lower() in {
