@@ -1,4 +1,7 @@
 import os
+import delivery
+import money
+from delivery import receipt
 import re
 import io
 import ssl
@@ -9,6 +12,7 @@ import time
 from calendar import monthrange
 import asyncio
 import hmac
+import secrets
 import logging
 import aiosqlite
 import asyncpg
@@ -124,8 +128,7 @@ def fmt(amount, currency=None):
 
 
 def parse_amount(text):
-    m = re.search(r"\d+(?:[.,]\d{1,2})?", text.replace(" ", ""))
-    return float(m.group().replace(",", ".")) if m else None
+    return operation_amount(text)
 
 
 _SPOKEN = dict(zip(
@@ -191,6 +194,8 @@ def _pop_number(tokens):
 
 def operation_amount(text):
     """Never concatenate independent numbers or truncate fractional digits."""
+    if re.search(r"(?:^|\s)[−-]\s*\d|(?:^|\s)[.,]\d", text):
+        return None
     amounts = re.findall(r"\d+(?:[.,]\d+)*", text)
     if len(amounts) != 1 or not re.fullmatch(r"\d{1,12}(?:[.,]\d{1,2})?", amounts[0]):
         return None
@@ -214,8 +219,8 @@ def parse_expense_batch(text):
             errors.append(f"Строка {number}: нужен формат «название сумма», например «Кола 5».")
             continue
         description = match.group("description").strip()
-        amount = float(match.group("amount").replace(",", "."))
-        if not description or amount <= 0:
+        amount = operation_amount(match.group("amount"))
+        if not description or amount is None or amount <= 0:
             errors.append(f"Строка {number}: укажи название и сумму больше нуля.")
             continue
         items.append({"description": description[:100], "amount": amount, "line": number})
@@ -246,6 +251,10 @@ def sparkline(values):
     if hi == lo:
         return blocks[3] * len(values)
     return "".join(blocks[round((v - lo) / (hi - lo) * 7)] for v in values)
+
+
+class PriceState(StatesGroup):
+    choosing = State()
 
 
 class CatState(StatesGroup):
@@ -379,9 +388,14 @@ class Database:
     def __init__(self):
         self._conn = None
         self._pool = None
+        self._shared = False
+        self._nested = None
 
     async def __aenter__(self):
-        if USE_POSTGRES:
+        if USE_POSTGRES and delivery.connection.get() is not None:
+            self._shared = True
+            self._conn = delivery.connection.get()
+        elif USE_POSTGRES:
             self._pool = await get_pg_pool()
             self._conn = await self._pool.acquire()
         else:
@@ -391,7 +405,10 @@ class Database:
 
     async def __aexit__(self, exc_type, exc, tb):
         try:
-            if USE_POSTGRES:
+            if self._shared:
+                if self._nested:
+                    await self.rollback()
+            elif USE_POSTGRES:
                 await self._pool.release(self._conn)
             else:
                 await self._conn.close()
@@ -404,7 +421,11 @@ class Database:
         stripped = query.strip()
         begin = re.fullmatch(r"BEGIN(?:\s+IMMEDIATE)?", stripped, re.I)
         if begin:
-            await self._conn.execute("BEGIN")
+            if self._shared:
+                self._nested = self._conn.transaction()
+                await self._nested.start()
+            else:
+                await self._conn.execute("BEGIN")
             if stripped.upper() != "BEGIN":
                 await self._conn.execute("LOCK TABLE savings_transactions IN SHARE ROW EXCLUSIVE MODE")
             return DBCursor()
@@ -436,12 +457,22 @@ class Database:
         await self._conn.execute(script)
 
     async def commit(self):
+        if self._shared:
+            if self._nested:
+                await self._nested.commit()
+                self._nested = None
+            return
         if not USE_POSTGRES:
             await self._conn.commit()
         elif self._conn.is_in_transaction():
             await self._conn.execute("COMMIT")
 
     async def rollback(self):
+        if self._shared:
+            if self._nested:
+                await self._nested.rollback()
+                self._nested = None
+            return
         if not USE_POSTGRES:
             await self._conn.rollback()
         elif self._conn.is_in_transaction():
@@ -456,6 +487,7 @@ async def init_db():
     if USE_POSTGRES:
         await init_postgres()
         await import_sqlite_if_empty()
+        await money.migrate_pg(await get_pg_pool())
         log.info("PostgreSQL подключён: постоянное хранилище активно")
         return
     async with db_connect() as db:
@@ -508,6 +540,7 @@ async def init_db():
             await db.execute("ALTER TABLE savings_transactions ADD COLUMN goal_id INTEGER")
         except Exception:
             pass
+        await money.migrate_sqlite(db)
         await db.commit()
 
 
@@ -676,7 +709,9 @@ async def save_expense_batch(uid, items, currency):
             category_ids = {name.casefold(): cid for cid, name in await cur.fetchall()}
             created_at = now()
             for item in items:
-                category = clean_ai_category(item["category"]) or "Другое"
+                category = item["category"]
+                if category.casefold() not in category_ids:
+                    category = clean_ai_category(category) or "Другое"
                 key = category.casefold()
                 if key not in category_ids:
                     cur = await db.execute(
@@ -707,7 +742,7 @@ async def tx_full(uid, txid):
 
 async def balance_totals(uid):
     async with db_connect() as db:
-        cur = await db.execute("""SELECT type,currency,SUM(amount) FROM transactions
+        cur = await db.execute("""SELECT type,currency,CAST(SUM(amount_minor) AS DOUBLE PRECISION)/100 FROM transactions
                                   WHERE user_id=? GROUP BY type,currency""", (uid,))
         return await cur.fetchall()
 
@@ -764,35 +799,35 @@ async def create_savings_goal(uid, name, emoji, currency):
 
 async def goal_balance(uid, goal_id):
     async with db_connect() as db:
-        cur = await db.execute("""SELECT kind,COALESCE(SUM(amount),0) FROM savings_transactions
+        cur = await db.execute("""SELECT kind,COALESCE(CAST(SUM(amount_minor) AS DOUBLE PRECISION)/100,0) FROM savings_transactions
                                   WHERE user_id=? AND goal_id=? GROUP BY kind""", (uid, goal_id))
         rows = await cur.fetchall()
     d = defaultdict(float)
     for kind, amount in rows:
         d[kind] += amount
-    return d["add"] - d["take"]
+    return money.total([d["add"], -d["take"]])
 
 
 async def savings_totals(uid):
     async with db_connect() as db:
-        cur = await db.execute("""SELECT currency,kind,SUM(amount) FROM savings_transactions
+        cur = await db.execute("""SELECT currency,kind,CAST(SUM(amount_minor) AS DOUBLE PRECISION)/100 FROM savings_transactions
                                   WHERE user_id=? GROUP BY currency,kind""", (uid,))
         rows = await cur.fetchall()
     result = defaultdict(float)
     for currency, kind, amount in rows:
-        result[currency] += amount if kind == "add" else -amount
+        result[currency] = money.total([result[currency], amount if kind == "add" else -amount])
     return {cur: amount for cur, amount in result.items() if abs(amount) > 0.005}
 
 
 async def savings_by_goals(uid):
     async with db_connect() as db:
         cur = await db.execute("""SELECT g.id,g.name,g.emoji,g.currency,
-            COALESCE(SUM(CASE WHEN s.kind='add' THEN s.amount ELSE -s.amount END),0)
+            COALESCE(CAST(SUM(CASE WHEN s.kind='add' THEN s.amount_minor ELSE -s.amount_minor END) AS DOUBLE PRECISION)/100,0)
             FROM savings_goals g LEFT JOIN savings_transactions s ON s.goal_id=g.id
             WHERE g.user_id=? GROUP BY g.id,g.name,g.emoji,g.currency ORDER BY g.id""", (uid,))
         goals = await cur.fetchall()
         cur = await db.execute("""SELECT currency,
-            SUM(CASE WHEN kind='add' THEN amount ELSE -amount END)
+            CAST(SUM(CASE WHEN kind='add' THEN amount_minor ELSE -amount_minor END) AS DOUBLE PRECISION)/100
             FROM savings_transactions WHERE user_id=? AND goal_id IS NULL
             GROUP BY currency""", (uid,))
         legacy = await cur.fetchall()
@@ -809,10 +844,10 @@ async def record_savings(uid, goal_id, kind, amount):
             if not goal:
                 await db.rollback()
                 return None, "Цель не найдена."
-            cur = await db.execute("""SELECT COALESCE(SUM(CASE WHEN kind='add' THEN amount ELSE -amount END),0)
+            cur = await db.execute("""SELECT COALESCE(CAST(SUM(CASE WHEN kind='add' THEN amount_minor ELSE -amount_minor END) AS DOUBLE PRECISION)/100,0)
                 FROM savings_transactions WHERE user_id=? AND goal_id=?""", (uid, goal_id))
             old = (await cur.fetchone())[0]
-            if kind == "take" and amount > old + 0.0001:
+            if kind == "take" and money.minor(amount) > money.minor(old):
                 await db.rollback()
                 return None, f"Нельзя снять больше, чем есть: {fmt(old, goal[2])}."
             cur = await db.execute("""INSERT INTO savings_transactions
@@ -820,7 +855,7 @@ async def record_savings(uid, goal_id, kind, amount):
                 (uid, amount, goal[2], kind, f"{goal[1]} {goal[0]}", now(), goal_id))
             txid = cur.lastrowid
             await db.commit()
-            return (txid, goal[2], old + amount if kind == "add" else old - amount), None
+            return (txid, goal[2], money.total([old, amount if kind == "add" else -amount])), None
         except Exception:
             await db.rollback()
             raise
@@ -1028,15 +1063,132 @@ async def transcribe_voice(bot, file_id):
     return None, "Не удалось распознать голос. Попробуй ещё раз или введи текстом."
 
 
-async def process_operation(m, text, typ, state=None):
-    amount = operation_amount(text)
+def label_key(name):
+    return " ".join((name or "").casefold().split())
+
+
+def rule_tag(tx):
+    value = json.dumps([tx[0], tx[3], tx[4], tx[5]], ensure_ascii=False)
+    return hmac.new(TOKEN.encode(), value.encode(), "sha256").hexdigest()[:14]
+
+
+async def rule_rows(uid, typ):
+    prefix = f"manual:{typ}:"
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT r.id,r.keyword,c.name FROM rules r
+            JOIN categories c ON r.category_id=c.id AND c.user_id=r.user_id
+            WHERE r.user_id=? AND c.type=? AND r.keyword LIKE ? ORDER BY r.id""",
+            (uid, typ, prefix + "%"))
+        return [(rid, keyword[len(prefix):], cat) for rid, keyword, cat in await cur.fetchall()]
+
+
+async def remember_category(uid, txid, tag):
+    tx = await tx_full(uid, txid)
+    if not tx or not hmac.compare_digest(rule_tag(tx), tag) or not label_key(tx[3]):
+        return False
+    key = f"manual:{tx[4]}:{label_key(tx[3])}"
+    async with db_connect() as db:
+        await db.execute("BEGIN")
+        try:
+            cur = await db.execute("""SELECT c.id FROM transactions t JOIN categories c
+                ON c.id=t.category_id AND c.user_id=t.user_id AND c.type=t.type
+                WHERE t.user_id=? AND t.id=? AND c.name=? AND t.description=?""",
+                (uid, txid, tx[5], tx[3]))
+            category = await cur.fetchone()
+            if not category:
+                await db.rollback()
+                return False
+            await db.execute("DELETE FROM rules WHERE user_id=? AND keyword=?", (uid, key))
+            await db.execute("INSERT INTO rules(user_id,keyword,category_id) VALUES(?,?,?)",
+                             (uid, key, category[0]))
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    return True
+
+
+def quick_category(description, categories, typ, rules):
+    name = label_key(description)
+    if name in rules:
+        return rules[name]
+    if typ == "expense" and name in {
+        "батон", "хлеб", "молоко", "продукты", "кофе", "чай", "пицца",
+        "такси", "метро", "автобус", "бензин", "аптека", "обед", "ужин",
+    }:
+        cat = heuristic_category(name, [c["name"] for c in categories] + ["Другое"], typ)
+        if cat != "Другое":
+            return cat
+    return None
+
+
+def price_choices(text):
+    """Offer explicit alternatives. Nothing is written until the owner selects one."""
+    if "\n" in text or len(text) > 120 or re.search(r"[-−]\s*\d", text):
+        return []
+    last = re.fullmatch(r"(.+?)\s+(\d{1,12}(?:[.,]\d{1,2})?)", text.strip())
+    if not last or not re.search(r"\d", last[1]) or not re.search(r"[^\W\d_]", last[1]):
+        return []
+    options = []
+    grouped = re.fullmatch(r"(.+?)\s+(\d{1,3}(?:\s\d{3}){1,3}(?:[.,]\d{1,2})?)", text.strip())
+    if grouped and not re.search(r"\d", grouped[1]):
+        options.append([grouped[1], operation_amount(re.sub(r"\s", "", grouped[2]))])
+    options.append([last[1], operation_amount(last[2])])
+    return [[name, amount] for name, amount in options if amount and len(name) <= 100]
+
+
+async def ask_price(m, typ, state, choices):
+    uid = m.from_user.id
+    user = await get_user(uid)
+    currency = user["currency"] if user else "BYN"
+    ticket = secrets.token_hex(6)
+    await state.clear()
+    await state.set_state(PriceState.choosing)
+    await state.update_data(ticket=ticket, options=choices, typ=typ, currency=currency)
+    kb = InlineKeyboardBuilder()
+    for i, (name, amount) in enumerate(choices):
+        kb.button(text=f"{fmt(amount, currency)} · {name[:32]}", callback_data=f"price_{ticket}_{i}")
+    kb.button(text="✏️ Ввести заново", callback_data=f"price_{ticket}_edit")
+    kb.button(text="Отмена", callback_data=f"price_{ticket}_cancel")
+    kb.adjust(1)
+    label = "Доход" if typ == "income" else "Расход"
+    await receipt(m, f"{label} · Вижу несколько чисел. Выбери верную сумму. Пока ничего не записано.",
+                  reply_markup=kb.as_markup())
+
+
+async def choose_price(c, state):
+    draft = await state.get_data()
+    _, ticket, choice = c.data.split("_")
+    if await state.get_state() != PriceState.choosing.state or draft.get("ticket") != ticket:
+        return await c.message.answer("Этот выбор уже закрыт.")
+    await state.clear()
+    if choice == "cancel":
+        return await receipt(c.message, "Отменено. Ничего не записано.", edit=True)
+    typ = draft["typ"]
+    user = await get_user(c.from_user.id)
+    if choice == "edit" or (user and user["currency"] != draft["currency"]):
+        await state.set_state(IncomeState.text if typ == "income" else ExpenseState.text)
+        return await receipt(c.message, "Введи название и одну сумму заново. Для отмены — /cancel.", edit=True)
+    name, amount = draft["options"][int(choice)]
+    await receipt(c.message, f"Выбрано: {html.escape(name)} · {fmt(amount, draft['currency'])}", edit=True)
+    await process_operation(c.message, name, typ, state, confirmed=(c.from_user.id, name, amount))
+
+
+async def process_operation(m, text, typ, state=None, *, confirmed=None):
+    if confirmed:
+        uid, name, amount = confirmed
+    else:
+        uid = m.from_user.id
+        amount = operation_amount(text)
     if amount is None and re.search(r"\d", text):
+        options = price_choices(text)
+        if state and options:
+            return await ask_price(m, typ, state, options)
         return await m.answer("Ничего не записано. Укажи одну сумму без пробелов, до двух знаков после запятой. Например «чехол 100».")
     if amount is None or amount <= 0:
         await m.answer("Не нашёл сумму. Пример: «кофе 5,50»" if typ == "expense"
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
         return
-    uid = m.from_user.id
     async with db_connect() as db:
         cur = await db.execute("""SELECT u.currency, c.id, c.name FROM users u
             JOIN categories c ON c.user_id=u.user_id
@@ -1048,28 +1200,27 @@ async def process_operation(m, text, typ, state=None):
     else:
         categories = await get_categories(uid, typ)
         currency = (await get_user(uid))["currency"]
-    description = heuristic_description(text, amount, typ)
-    category = None
-    if typ == "expense" and description.lower() in {
-        "батон", "хлеб", "молоко", "продукты", "кофе", "чай", "пицца",
-        "такси", "метро", "автобус", "бензин", "аптека", "обед", "ужин",
-    }:
-        category = heuristic_category(text, [c["name"] for c in categories] + ["Другое"], typ)
-    if not category or category == "Другое":
-        category, description = await asyncio.gather(
-            ai_category(text, categories, typ),
-            ai_description(text, typ))
+    description = name if confirmed else heuristic_description(text, amount, typ)
+    rules = {key: cat for _, key, cat in await rule_rows(uid, typ)}
+    category = quick_category(description, categories, typ, rules)
+    if not category:
+        if confirmed:
+            category = await ai_category(text, categories, typ)
+        else:
+            category, description = await asyncio.gather(
+                ai_category(text, categories, typ),
+                ai_description(text, typ))
     cat = next((c for c in categories if c["name"].lower() == category.lower()), None)
     if cat:
         txid = await save_transaction(uid, amount, currency, cat["id"], description, typ)
-        await m.answer(f"✅ {'Доход' if typ == 'income' else 'Расход'}: {fmt(amount, currency)}\n"
+        await receipt(m, f"✅ {'Доход' if typ == 'income' else 'Расход'}: {fmt(amount, currency)}\n"
                        f"📝 {html.escape(description)}\n{CAT_EMOJI.get(cat['name'], '📂')} "
                        f"Категория: {html.escape(cat['name'])}", reply_markup=tx_actions(txid))
     else:
         if state is None:
             cid = await add_category(uid, category, typ)
             txid = await save_transaction(uid, amount, currency, cid, description, typ)
-            return await m.answer(f"✅ Сохранено: {fmt(amount, currency)}\n📝 {html.escape(description)}",
+            return await receipt(m, f"✅ Сохранено: {fmt(amount, currency)}\n📝 {html.escape(description)}",
                                   reply_markup=tx_actions(txid))
         await state.set_state(CatState.choosing)
         await state.update_data(amount=amount, currency=currency, description=description, typ=typ)
@@ -1095,20 +1246,19 @@ async def process_expense_input(m, text, state=None):
     await ensure_user(uid)
     user = await get_user(uid)
     categories = await get_categories(uid, "expense")
-    wait = await m.answer(f"⏳ Добавляю позиций: {len(items)}…")
+    rules = {key: cat for _, key, cat in await rule_rows(uid, "expense")}
     semaphore = asyncio.Semaphore(3)
 
     async def classify(item):
-        async with semaphore:
-            category = await ai_category(item["description"], categories, "expense")
-            return {**item, "category": category}
+        category = quick_category(item["description"], categories, "expense", rules)
+        if not category:
+            async with semaphore:
+                category = await ai_category(item["description"], categories, "expense")
+        return {**item, "category": category}
 
-    try:
-        classified = await asyncio.gather(*(classify(item) for item in items))
-        saved = await save_expense_batch(uid, classified, user["currency"])
-    finally:
-        await wait.delete()
-    total = sum(item["amount"] for item in saved)
+    classified = await asyncio.gather(*(classify(item) for item in items))
+    saved = await save_expense_batch(uid, classified, user["currency"])
+    total = money.total(item["amount"] for item in saved)
     lines = [f"✅ <b>Добавлено расходов: {len(saved)}</b>",
              f"Всего: <b>{fmt(total, user['currency'])}</b>", ""]
     for item in saved:
@@ -1118,13 +1268,15 @@ async def process_expense_input(m, text, state=None):
     kb.button(text="📋 Изменить или удалить", callback_data="page_recent_0")
     kb.button(text="⚙️ Меню", callback_data="menu_main")
     kb.adjust(1)
-    await m.answer("\n".join(lines), reply_markup=kb.as_markup())
+    await receipt(m, "\n".join(lines), reply_markup=kb.as_markup())
 
 
-def tx_actions(txid):
+def tx_actions(txid, remember=None):
     kb = InlineKeyboardBuilder()
     kb.button(text="✏️ Изменить", callback_data=f"edit_{txid}")
     kb.button(text="↩️ Отменить", callback_data=f"undo_{txid}")
+    if remember:
+        kb.button(text="📌 Запомнить для этого названия", callback_data=f"remember_{txid}_{remember}")
     kb.adjust(2)
     return kb.as_markup()
 
@@ -1410,7 +1562,7 @@ async def build_excel(uid, savings_only=False):
                 inc = sum(r[2] for r in all_totals if r[0] == "income" and r[1] == cur_name)
                 exp = sum(r[2] for r in all_totals if r[0] == "expense" and r[1] == cur_name)
                 initial = user["initial_balance"] if cur_name == user["initial_currency"] else 0
-                balances.append([cur_name, initial, inc, exp, initial + inc - exp])
+                balances.append([cur_name, initial, inc, exp, money.total([initial, inc, -exp])])
             sheets_to_style = [ws, summary, balances]
     for sheet in sheets_to_style:
         for cell in sheet[1]:
@@ -1544,8 +1696,23 @@ async def categories_view(uid, typ, page=0):
     kb.row(InlineKeyboardButton(text="💸 Расходы", callback_data="page_cats_expense_0"),
            InlineKeyboardButton(text="💰 Доходы", callback_data="page_cats_income_0"))
     kb.row(InlineKeyboardButton(text="➕ Своя категория", callback_data="cats_new"))
+    kb.row(InlineKeyboardButton(text="📌 Мои правила", callback_data=f"page_rules_{typ}_0"))
     add_pager(kb, f"cats_{typ}", page, pages)
     return text, kb.as_markup()
+
+
+async def rules_view(uid, typ, page=0):
+    rows = await rule_rows(uid, typ)
+    visible, page, pages = page_parts(rows, page)
+    kb = InlineKeyboardBuilder()
+    kind = "расходов" if typ == "expense" else "доходов"
+    lines = [f"📌 Правила {kind} · {page+1}/{pages}"]
+    for rid, name, category in visible:
+        lines.append(f"{html.escape(name)} → {html.escape(category)}")
+        kb.row(InlineKeyboardButton(text=f"Удалить · {name[:32]}", callback_data=f"forget_{rid}_{typ}_{page}"))
+    lines.append("Чтобы добавить или заменить правило, измени категорию операции и нажми «Запомнить для этого названия».")
+    add_pager(kb, f"rules_{typ}", page, pages, back=f"page_cats_{typ}_0")
+    return "\n\n".join(lines), kb.as_markup()
 
 
 async def goals_view(uid, page=0):
@@ -1598,7 +1765,7 @@ async def budgets_view(uid, page=0):
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="➕ Установить или изменить", callback_data="budget_cats_0"))
     for bid, amount, cur, name in visible:
-        spent = sum(await convert_safe(r[1], r[2], cur) for r in stats if r[4] == "expense" and r[6] == name)
+        spent = sum([await convert_safe(r[1], r[2], cur) for r in stats if r[4] == "expense" and r[6] == name])
         text += f"{html.escape(name or 'Без категории')}: {fmt(spent,cur)} / {fmt(amount,cur)}\n"
         text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
         kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{bid}", callback_data=f"delbudget_{bid}"))
@@ -1638,6 +1805,8 @@ async def page_handler(c: CallbackQuery, state: FSMContext):
         text, kb = await savings_history_view(uid, page)
     elif data.startswith("page_recur_"):
         text, kb = await recurring_view(uid, page)
+    elif data.startswith(("page_rules_income_", "page_rules_expense_")):
+        text, kb = await rules_view(uid, data.split("_")[2], page)
     elif data.startswith("page_cats_expense_"):
         text, kb = await categories_view(uid, "expense", page)
     elif data.startswith("page_cats_income_"):
@@ -1722,7 +1891,7 @@ async def cmd_balance(m: Message):
     for cur in sorted(currencies):
         initial = user["initial_balance"] if cur == user["initial_currency"] else 0
         inc, exp = data[cur]["income"], data[cur]["expense"]
-        text += (f"<b>{cur}</b>: {fmt(initial+inc-exp,cur)}\n"
+        text += (f"<b>{cur}</b>: {fmt(money.total([initial, inc, -exp]),cur)}\n"
                  f"   начальный {fmt(initial,cur)} + доходы {fmt(inc,cur)} − расходы {fmt(exp,cur)}\n")
     await m.answer(text, reply_markup=MAIN_KB)
 
@@ -1806,7 +1975,7 @@ async def savings_goal_text(m: Message, state: FSMContext):
 
 
 async def savings_amount(m: Message, state: FSMContext):
-    amount = parse_amount(m.text)
+    amount = operation_amount(m.text)
     if amount is None or amount <= 0:
         return await m.answer("Введи положительную сумму, например 100 или 25,50")
     data = await state.get_data()
@@ -1819,9 +1988,9 @@ async def savings_amount(m: Message, state: FSMContext):
     action = "Пополнено" if data["kind"] == "add" else "Снято"
     kb = InlineKeyboardBuilder()
     kb.button(text="↩️ Отменить операцию", callback_data=f"sundo_{txid}")
-    await m.answer(f"✅ {action}: {fmt(amount,currency)}\n{goal['emoji']} {goal['name']}\n"
+    await receipt(m, f"✅ {action}: {fmt(amount,currency)}\n{goal['emoji']} {goal['name']}\n"
                    f"Остаток цели: {fmt(remaining,currency)}", reply_markup=kb.as_markup())
-    await m.answer("Накопления обновлены.", reply_markup=SAVINGS_KB)
+    await receipt(m, "Накопления обновлены.", reply_markup=SAVINGS_KB)
 
 
 async def savings_goals_list(m: Message):
@@ -1895,7 +2064,7 @@ async def cmd_cancel(m: Message, state: FSMContext):
             return await m.answer("Операция не найдена.")
         await db.execute("DELETE FROM transactions WHERE id=? AND user_id=?", (txid, m.from_user.id))
         await db.commit()
-    await m.answer(f"Операция #{txid} удалена.")
+    await receipt(m, f"Операция #{txid} удалена.")
 
 
 async def cmd_savings_cancel(m: Message):
@@ -1917,19 +2086,19 @@ async def undo_savings_id(m, txid, uid=None):
                 await db.rollback()
                 return await m.answer("Операция накопления не найдена.")
             amount, kind, goal_id = row
-            balance_sql = """SELECT COALESCE(SUM(CASE WHEN kind='add' THEN amount ELSE -amount END),0)
+            balance_sql = """SELECT COALESCE(CAST(SUM(CASE WHEN kind='add' THEN amount_minor ELSE -amount_minor END) AS DOUBLE PRECISION)/100,0)
                 FROM savings_transactions WHERE user_id=? AND """
             if goal_id is None:
                 cur = await db.execute(balance_sql + "goal_id IS NULL", (uid,))
             else:
                 cur = await db.execute(balance_sql + "goal_id=?", (uid, goal_id))
             balance = (await cur.fetchone())[0]
-            if kind == "add" and balance - amount < -0.0001:
+            if kind == "add" and money.minor(balance) < money.minor(amount):
                 await db.rollback()
                 return await m.answer("Нельзя отменить пополнение: часть денег уже снята.")
             await db.execute("DELETE FROM savings_transactions WHERE id=? AND user_id=?", (txid, uid))
             await db.commit()
-            await m.answer(f"↩️ Операция накопления #{txid} отменена.")
+            await receipt(m, f"↩️ Операция накопления #{txid} отменена.")
         except Exception:
             await db.rollback()
             raise
@@ -2030,6 +2199,23 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
     data = c.data
     uid = c.from_user.id
     await answer_callback(c)
+    if data.startswith("remember_"):
+        _, txid, tag = data.split("_")
+        if not await remember_category(uid, int(txid), tag):
+            return await c.message.answer("Операция изменилась. Выбери категорию заново.")
+        return await receipt(c.message, "📌 Правило сохранено. Управление — «Категории» → «Мои правила».")
+    if data.startswith("forget_"):
+        _, rid, typ, page = data.split("_")
+        if typ not in ("expense", "income"):
+            return
+        async with db_connect() as db:
+            await db.execute("DELETE FROM rules WHERE id=? AND user_id=? AND keyword LIKE ?",
+                             (int(rid), uid, f"manual:{typ}:%"))
+            await db.commit()
+        text, kb = await rules_view(uid, typ, int(page))
+        return await receipt(c.message, text, reply_markup=kb, edit=True)
+    if data.startswith("price_"):
+        return await choose_price(c, state)
     if data == "noop":
         return
     if data == "cancel_fsm":
@@ -2092,9 +2278,9 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
                 return await c.message.answer("Категория не найдена.")
         txid = await save_transaction(uid, amount, fsm["currency"], int(cid), description, typ)
         await state.clear()
-        return await c.message.edit_text(
+        return await receipt(c.message,
             f"✅ Сохранено: {fmt(amount,fsm['currency'])}\n{html.escape(description)}",
-            reply_markup=tx_actions(txid))
+            edit=True, reply_markup=tx_actions(txid))
     if data.startswith("catnew_"):
         typ = data.split("_")[1]
         await state.set_state(CustomCatState.text)
@@ -2117,9 +2303,9 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         await state.clear()
         tx = await tx_full(uid, txid)
         if tx:
-            return await c.message.edit_text(
+            return await receipt(c.message,
                 f"✅ #{txid} · {html.escape(tx[3] or '')} · {fmt(tx[1], tx[2])}\n"
-                f"Категория: {html.escape(tx[5])}", reply_markup=tx_actions(txid))
+                f"Категория: {html.escape(tx[5])}", edit=True, reply_markup=tx_actions(txid, rule_tag(tx)))
         return
     if data.startswith("edit_"):
         txid = int(data.split("_")[1])
@@ -2144,7 +2330,7 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         async with db_connect() as db:
             await db.execute("DELETE FROM transactions WHERE id=? AND user_id=?", (txid, uid))
             await db.commit()
-        return await c.message.edit_text(f"↩️ Операция #{txid} отменена.")
+        return await receipt(c.message, f"↩️ Операция #{txid} отменена.", edit=True)
     if data.startswith("sundo_"):
         return await undo_savings_id(c.message, int(data.split("_")[1]), uid)
     if data.startswith("stats_"):
@@ -2259,13 +2445,13 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
                 VALUES(?,?,?,?,?,?,?)""", (uid, amount, fsm["currency"], cid, desc, period, today()))
             await db.commit()
         await state.clear()
-        return await c.message.answer(f"✅ {desc}: {fmt(amount,fsm['currency'])}, {RECUR_PERIODS[period]}.")
+        return await receipt(c.message, f"✅ {html.escape(desc)}: {fmt(amount,fsm['currency'])}, {RECUR_PERIODS[period]}.")
 
 
 # ---------------- FSM ввод ----------------
 
 async def onboard_balance(m: Message, state: FSMContext):
-    amount = parse_amount(m.text)
+    amount = operation_amount(m.text)
     if amount is None or amount < 0:
         return await m.answer("Введи число, например 1500 или 0")
     user = await get_user(m.from_user.id)
@@ -2274,7 +2460,7 @@ async def onboard_balance(m: Message, state: FSMContext):
                          (amount, user["currency"], m.from_user.id))
         await db.commit()
     await state.clear()
-    await m.answer(f"✅ Начальный баланс: {fmt(amount,user['currency'])}\nТеперь можно добавлять операции.",
+    await receipt(m, f"✅ Начальный баланс: {fmt(amount,user['currency'])}\nТеперь можно добавлять операции.",
                    reply_markup=MAIN_KB)
 
 
@@ -2300,10 +2486,10 @@ async def custom_cat_text(m: Message, state: FSMContext):
     if amount:
         txid = await save_transaction(m.from_user.id, amount, fsm["currency"], cid,
                                       fsm.get("description") or heuristic_description(name, amount, typ), typ)
-        await m.answer(f"✅ Категория «{html.escape(name)}» создана, операция сохранена.",
+        await receipt(m, f"✅ Категория «{html.escape(name)}» создана, операция сохранена.",
                        reply_markup=tx_actions(txid))
     else:
-        await m.answer(f"✅ Категория «{html.escape(name)}» создана.")
+        await receipt(m, f"✅ Категория «{html.escape(name)}» создана.")
 
 
 async def search_text(m: Message, state: FSMContext):
@@ -2331,12 +2517,12 @@ async def edit_text(m: Message, state: FSMContext):
                          (amount, desc, txid, m.from_user.id))
         await db.commit()
     await state.clear()
-    await m.answer(f"✏️ Операция #{txid} изменена: {fmt(amount, tx[2])} — {html.escape(desc or '')}",
+    await receipt(m, f"✏️ Операция #{txid} изменена: {fmt(amount, tx[2])} — {html.escape(desc or '')}",
                    reply_markup=tx_actions(txid))
 
 
 async def budget_amount(m: Message, state: FSMContext):
-    amount = parse_amount(m.text)
+    amount = operation_amount(m.text)
     if amount is None or amount <= 0:
         return await m.answer("Введи положительную сумму.")
     fsm = await state.get_data()
@@ -2352,7 +2538,7 @@ async def budget_amount(m: Message, state: FSMContext):
                              (m.from_user.id, fsm["category_id"], amount, user["currency"]))
         await db.commit()
     await state.clear()
-    await m.answer(f"🎯 Бюджет установлен: {fmt(amount,user['currency'])} в месяц.")
+    await receipt(m, f"🎯 Бюджет установлен: {fmt(amount,user['currency'])} в месяц.")
 
 
 async def recur_text(m: Message, state: FSMContext):
@@ -2361,7 +2547,9 @@ async def recur_text(m: Message, state: FSMContext):
         parts = m.text.split()
         try:
             day = int(parts[0])
-            amount = parse_amount(parts[1])
+            if len(parts) != 2:
+                raise ValueError
+            amount = operation_amount(parts[1])
             if not 1 <= day <= 31 or amount is None or amount <= 0:
                 raise ValueError
         except (ValueError, IndexError):
@@ -2371,8 +2559,8 @@ async def recur_text(m: Message, state: FSMContext):
                              (day, amount, m.from_user.id))
             await db.commit()
         await state.clear()
-        return await m.answer(f"💼 Зарплата: {day} числа, {fmt(amount, (await get_user(m.from_user.id))['currency'])}. Напомню в этот день.")
-    amount = parse_amount(m.text)
+        return await receipt(m, f"💼 Зарплата: {day} числа, {fmt(amount, (await get_user(m.from_user.id))['currency'])}. Напомню в этот день.")
+    amount = operation_amount(m.text)
     if amount is None or amount <= 0:
         return await m.answer("Пример: «интернет 30»")
     desc = heuristic_description(m.text, amount, "expense")
@@ -2394,7 +2582,10 @@ async def voice_handler(m: Message, state: FSMContext):
         return await m.answer("Сначала заверши текущее действие или нажми /cancel. Голосовое не записано.")
     typ = "income" if current == IncomeState.text.state else "expense"
     wait = await m.answer("🎙 Распознаю голос…")
+    started = time.monotonic()
     text, error = await transcribe_voice(m.bot, m.voice.file_id)
+    log.info("Speech result=%s elapsed_ms=%d", "ok" if text else "empty_or_error",
+             (time.monotonic()-started)*1000)
     try:
         await wait.delete()
     except Exception as exc:
@@ -2404,6 +2595,9 @@ async def voice_handler(m: Message, state: FSMContext):
     await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
     operation_text = normalize_voice_amount(text)
     if not operation_amount(operation_text):
+        options = price_choices(text.rstrip(".!?"))
+        if options:
+            return await ask_price(m, typ, state, options)
         return await m.answer("Не удалось однозначно определить сумму. Ничего не записано. Пример «кофе 4,50».")
     await state.clear()
     if typ == "income":
@@ -2415,6 +2609,10 @@ async def voice_handler(m: Message, state: FSMContext):
 async def text_handler(m: Message, state: FSMContext):
     if m.text.startswith("/"):
         return
+    if await state.get_state() == PriceState.choosing.state:
+        typ = (await state.get_data())["typ"]
+        await state.clear()
+        return await process_operation(m, m.text, typ, state)
     await process_expense_input(m, m.text, state)
 
 
@@ -2584,6 +2782,9 @@ async def telegram_webhook(request):
     dp = request.app["dp"]
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
+    if "inbox" in request.app:
+        await request.app["inbox"].accept(data, update, now())
+        return web.Response(text="OK")
     # Claim before dispatch, including simultaneous retries on different workers.
     async with db_connect() as db:
         cur = await db.execute("""INSERT INTO telegram_updates(update_id, received_at)
@@ -2670,7 +2871,11 @@ async def main():
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
     ])
-    dp = Dispatcher(storage=MemoryStorage())
+    durable = bool(WEBHOOK_URL and USE_POSTGRES)
+    if durable:
+        pool = await get_pg_pool()
+        await pool.execute(delivery.SCHEMA)
+    dp = Dispatcher(storage=delivery.DialogStorage() if durable else MemoryStorage())
     dp.include_router(build_router())
     asyncio.create_task(scheduler(bot))
     asyncio.create_task(backup_loop(bot))
@@ -2681,6 +2886,11 @@ async def main():
         app = web.Application()
         app["bot"] = bot
         app["dp"] = dp
+        if durable:
+            inbox = delivery.Inbox(pool, bot, dp)
+            log.info("PostgreSQL webhook inbox ready")
+            app["inbox"] = inbox
+            app["workers"] = [asyncio.create_task(inbox.run()) for _ in range(2)]
         app.router.add_get("/", health)
         app.router.add_get("/health", health)
         app.router.add_post("/webhook", telegram_webhook)
