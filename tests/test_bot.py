@@ -122,6 +122,55 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         bot.USE_POSTGRES = self.old_postgres
         self.tempdir.cleanup()
 
+    def test_spoken_prices(self):
+        for phrase, price in [("Кофе четыре рубля.", 4), ("батон два рубля двадцать копеек", 2.2),
+                              ("такси двадцать один рубль пять копеек", 21.05),
+                              ("пакет 50 копеек", .5), ("чай 3 75", 3.75)]:
+            self.assertEqual(bot.operation_amount(bot.normalize_voice_amount(phrase)), price, phrase)
+
+    def test_incomplete_voice_price(self):
+        for phrase in ("четыре рубля пятьдесят", "чашка сто двадцать рублей", "кофе два 20 копеек"):
+            self.assertIsNone(bot.operation_amount(bot.normalize_voice_amount(phrase)))
+
+    async def test_ambiguous_prices_do_not_save(self):
+        message = FakeMessage()
+        for text in ["чехол iPhone 15 100", "чай 2,345", "батон 4 кофе 5", "кофе 1.2.3"]:
+            await bot.process_operation(message, text, "expense")
+            self.assertIn("Ничего не записано", message.answers[-1][0])
+        self.assertIsNone(await bot.get_user(101))
+
+    async def test_voice_does_not_interrupt_edit(self):
+        state = AsyncMock()
+        state.get_state.return_value = bot.EditState.text.state
+        message = FakeMessage()
+        await bot.voice_handler(message, state)
+        state.clear.assert_not_awaited()
+        self.assertIn("/cancel", message.answers[0][0])
+
+    async def test_edit_amount_and_category(self):
+        cats = await bot.get_categories(101)
+        other = (await bot.get_categories(202))[0]
+        income = (await bot.get_categories(101, "income"))[0]
+        txid = await bot.save_transaction(101, 2, "BYN", cats[0]["id"], "Батон")
+        state = AsyncMock()
+        state.get_data.return_value = {"txid": txid}
+        state.get_state.return_value = bot.EditState.text.state
+        msg = FakeMessage()
+        msg.text = "2,20"
+        await bot.edit_text(msg, state)
+        self.assertEqual(tuple((await bot.tx_full(101, txid))[1:4]), (2.2, "BYN", "Батон"))
+        cb = SimpleNamespace(message=msg, from_user=msg.from_user, answer=AsyncMock(), data=f"edit_{txid}")
+        await bot.callback_handler(cb, state)
+        for cat in (other, income, cats[1]):
+            cb.data = f"recategorize_{txid}_{cat['id']}"
+            await bot.callback_handler(cb, state)
+            expected = cats[1] if cat == cats[1] else cats[0]
+            self.assertEqual((await bot.tx_full(101, txid))[5], expected["name"])
+        state.get_state.return_value = None
+        cb.data = f"recategorize_{txid}_{cats[0]['id']}"
+        await bot.callback_handler(cb, state)
+        self.assertEqual((await bot.tx_full(101, txid))[5], cats[1]["name"])
+
     async def test_repeated_delivery(self):
         dp = AsyncMock()
         req = SimpleNamespace(app={"bot": MagicMock(), "dp": dp}, headers={},

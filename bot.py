@@ -128,9 +128,73 @@ def parse_amount(text):
     return float(m.group().replace(",", ".")) if m else None
 
 
+_SPOKEN = dict(zip(
+    "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать".split(),
+    range(20)))
+_SPOKEN.update(одна=1, две=2)
+_TENS = dict(zip("двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split(), range(20, 100, 10)))
+
+
 def normalize_voice_amount(text):
-    """Превращает распознанное на слух «3 75» в конце фразы в «3,75»."""
-    return re.sub(r"(\d+)\s+(\d{2})\s*$", r"\1,\2", text.strip())
+    """Normalize a trailing spoken price, including explicit rubles and kopecks."""
+    text = text.strip().rstrip(".!?").strip()
+    tokens = text.split()
+    if not tokens:
+        return ""
+    if re.search(r"\b(?:рубль|рубля|рублей|руб)\s+\S", text, re.I) and not re.search(
+            r"\b(?:копейка|копейки|копеек|коп)$", text, re.I):
+        return ""
+    kopecks = None
+    if re.fullmatch(r"копе(?:йка|йки|ек)|коп", tokens[-1], re.I):
+        tokens.pop()
+        kopecks = _pop_number(tokens)
+        if kopecks is None or kopecks > 99:
+            return ""
+    if tokens and re.fullmatch(r"руб(?:ль|ля|лей)?", tokens[-1], re.I):
+        tokens.pop()
+    elif kopecks is not None:
+        if tokens and (tokens[-1].isdigit() or tokens[-1].lower() in {*_SPOKEN, *_TENS}):
+            return ""
+        return " ".join(tokens + [f"0,{kopecks:02}"])
+    elif re.search(r"\d+\s+\d{2}$", text):
+        return re.sub(r"(\d+)\s+(\d{2})$", r"\1,\2", text)
+    if tokens and re.fullmatch(r"\d+[.,]\d{1,2}", tokens[-1]) and kopecks is None:
+        return " ".join(tokens)
+    value = _pop_number(tokens)
+    if value is None:
+        return text if kopecks is None else ""
+    if tokens and re.fullmatch(r"руб(?:ль|ля|лей)?", tokens[-1], re.I):
+        return ""
+    if tokens and tokens[-1].lower() in {*_SPOKEN, *_TENS, "сто", "двести", "триста",
+            "четыреста", "пятьсот", "шестьсот", "семьсот", "восемьсот", "девятьсот",
+            "тысяча", "тысячи", "тысяч"}:
+        return ""
+    price = str(value) if kopecks is None else f"{value},{kopecks:02}"
+    return " ".join(tokens + [price])
+
+
+def _pop_number(tokens):
+    if not tokens:
+        return None
+    word = tokens[-1].lower()
+    if word.isdecimal() and len(word) <= 12:
+        tokens.pop()
+        return int(word)
+    if word not in _SPOKEN and word not in _TENS:
+        return None
+    tokens.pop()
+    value = _SPOKEN.get(word, _TENS.get(word))
+    if 0 < value < 10 and tokens and tokens[-1].lower() in _TENS:
+        value += _TENS[tokens.pop().lower()]
+    return value
+
+
+def operation_amount(text):
+    """Never concatenate independent numbers or truncate fractional digits."""
+    amounts = re.findall(r"\d+(?:[.,]\d+)*", text)
+    if len(amounts) != 1 or not re.fullmatch(r"\d{1,12}(?:[.,]\d{1,2})?", amounts[0]):
+        return None
+    return float(amounts[0].replace(",", "."))
 
 
 def strip_amount(text):
@@ -965,7 +1029,9 @@ async def transcribe_voice(bot, file_id):
 
 
 async def process_operation(m, text, typ, state=None):
-    amount = parse_amount(text)
+    amount = operation_amount(text)
+    if amount is None and re.search(r"\d", text):
+        return await m.answer("Ничего не записано. Укажи одну сумму без пробелов, до двух знаков после запятой. Например «чехол 100».")
     if amount is None or amount <= 0:
         await m.answer("Не нашёл сумму. Пример: «кофе 5,50»" if typ == "expense"
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
@@ -2034,13 +2100,43 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         await state.set_state(CustomCatState.text)
         await state.update_data(typ=typ)
         return await c.message.answer("Введи название новой категории:")
+    if data.startswith("recategorize_"):
+        _, txid, cid = data.split("_")
+        txid, cid = int(txid), int(cid)
+        fsm = await state.get_data()
+        if fsm.get("txid") != txid or await state.get_state() != EditState.text.state:
+            return await c.message.answer("Редактирование завершено. Нажми «Изменить» ещё раз.")
+        async with db_connect() as db:
+            cur = await db.execute("""UPDATE transactions SET category_id=?
+                WHERE id=? AND user_id=? AND EXISTS (
+                    SELECT 1 FROM categories c WHERE c.id=? AND c.user_id=?
+                    AND c.type=transactions.type)""", (cid, txid, uid, cid, uid))
+            await db.commit()
+            if cur.rowcount != 1:
+                return await c.message.answer("Операция или категория недоступна.")
+        await state.clear()
+        tx = await tx_full(uid, txid)
+        if tx:
+            return await c.message.edit_text(
+                f"✅ #{txid} · {html.escape(tx[3] or '')} · {fmt(tx[1], tx[2])}\n"
+                f"Категория: {html.escape(tx[5])}", reply_markup=tx_actions(txid))
+        return
     if data.startswith("edit_"):
         txid = int(data.split("_")[1])
-        if not await tx_full(uid, txid):
+        tx = await tx_full(uid, txid)
+        if not tx:
             return await c.message.answer("Операция не найдена.")
+        kb = InlineKeyboardBuilder()
+        for cat in await get_categories(uid, tx[4]):
+            kb.button(text=cat["name"], callback_data=f"recategorize_{txid}_{cat['id']}")
+        kb.button(text="Закрыть", callback_data="cancel_fsm")
+        kb.adjust(2)
         await state.set_state(EditState.text)
         await state.update_data(txid=txid)
-        return await c.message.answer("Введи новую сумму и описание, например «такси 15»:")
+        return await c.message.answer(
+            f"#{txid} · {html.escape(tx[3] or '')} · {fmt(tx[1], tx[2])}\n"
+            f"Сейчас: {html.escape(tx[5])}. Выбери категорию или введи новую сумму и описание. "
+            "Если отправишь только сумму, описание сохранится.", reply_markup=kb.as_markup())
     if data.startswith("undo_"):
         txid = int(data.split("_")[1])
         if not await tx_full(uid, txid):
@@ -2222,16 +2318,21 @@ async def search_text(m: Message, state: FSMContext):
 async def edit_text(m: Message, state: FSMContext):
     fsm = await state.get_data()
     txid = fsm.get("txid")
-    amount = parse_amount(m.text)
+    amount = operation_amount(m.text)
     if amount is None or amount <= 0:
-        return await m.answer("Не нашёл сумму. Попробуй ещё раз.")
-    desc = heuristic_description(m.text, amount, "expense")
+        return await m.answer("Укажи одну сумму, например «такси 15».")
+    tx = await tx_full(m.from_user.id, txid)
+    if not tx:
+        await state.clear()
+        return await m.answer("Операция уже удалена.")
+    desc = tx[3] if not re.search(r"[а-яёa-z]", m.text, re.I) else heuristic_description(m.text, amount, tx[4])
     async with db_connect() as db:
         await db.execute("UPDATE transactions SET amount=?,description=? WHERE id=? AND user_id=?",
                          (amount, desc, txid, m.from_user.id))
         await db.commit()
     await state.clear()
-    await m.answer(f"✏️ Операция #{txid} изменена: {fmt(amount)} — {desc}")
+    await m.answer(f"✏️ Операция #{txid} изменена: {fmt(amount, tx[2])} — {html.escape(desc or '')}",
+                   reply_markup=tx_actions(txid))
 
 
 async def budget_amount(m: Message, state: FSMContext):
@@ -2289,6 +2390,8 @@ async def recur_text(m: Message, state: FSMContext):
 
 async def voice_handler(m: Message, state: FSMContext):
     current = await state.get_state()
+    if current not in (None, IncomeState.text.state, ExpenseState.text.state):
+        return await m.answer("Сначала заверши текущее действие или нажми /cancel. Голосовое не записано.")
     typ = "income" if current == IncomeState.text.state else "expense"
     wait = await m.answer("🎙 Распознаю голос…")
     text, error = await transcribe_voice(m.bot, m.voice.file_id)
@@ -2299,8 +2402,10 @@ async def voice_handler(m: Message, state: FSMContext):
     if error:
         return await m.answer(error)
     await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
-    await state.clear()
     operation_text = normalize_voice_amount(text)
+    if not operation_amount(operation_text):
+        return await m.answer("Не удалось однозначно определить сумму. Ничего не записано. Пример «кофе 4,50».")
+    await state.clear()
     if typ == "income":
         await process_operation(m, operation_text, typ, state)
     else:
