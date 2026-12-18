@@ -103,6 +103,29 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         await self.call("settings",currency="USD",digest="weekly")
         self.assertEqual((await bot.get_user(101))["currency"],"USD")
 
+    async def test_budget_totals_match_chat_for_selected_currency_and_month(self):
+        with patch.object(bot, "local_now", return_value=bot.datetime(2026, 12, 18)):
+            snapshot = await self.call("overview", currency="BYN")
+            cid = next(c["id"] for c in snapshot["categories"] if c["type"] == "expense")
+            await self.call("limit", category_id=cid, cents=2000, currency="BYN")
+            # Only the 325-minor-unit December BYN expense belongs in the budget.
+            for cents, currency, kind, created_at in (
+                (325, "BYN", "expense", "2026-12-01 00:00:00"),
+                (1000, "EUR", "expense", "2026-12-15 12:00:00"),
+                (980, "BYN", "income", "2026-12-15 12:00:00"),
+                (777, "BYN", "expense", "2026-11-30 23:59:59"),
+                (888, "BYN", "expense", "2027-01-01 00:00:00"),
+            ):
+                await self.pool.execute("""INSERT INTO transactions
+                    (user_id,amount_minor,currency,category_id,type,created_at)
+                    VALUES(101,$1,$2,$3,$4,$5)""", cents, currency, cid, kind, created_at)
+            snapshot = await self.call("overview", currency="BYN")
+            self.assertEqual(snapshot["groups"][str(cid)], 325)
+            with patch.object(bot, "get_rates", return_value={"EUR": 1}) as rates:
+                text, _ = await bot.budgets_view(101)
+            self.assertIn(f"Потрачено {bot.fmt(3.25, 'BYN')}", text)
+            rates.assert_not_called()
+
     async def test_pages(self):
         await self.call("overview")
         await self.pool.execute("""INSERT INTO transactions(user_id,amount_minor,currency,type,created_at)

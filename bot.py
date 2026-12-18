@@ -1951,31 +1951,40 @@ async def search_view(uid, query, page=0):
 
 
 async def budgets_view(uid, page=0):
+    first = local_now().replace(day=1)
+    start = first.date().isoformat()
+    end = (first + timedelta(days=32)).replace(day=1).date().isoformat()
+    # Match the Mini App: no FX conversion; use the budget's own currency.
     async with db_connect() as db:
-        cur = await db.execute("""SELECT b.id,b.amount,b.currency,c.name FROM budgets b
-            LEFT JOIN categories c ON c.id=b.category_id WHERE b.user_id=? ORDER BY b.id DESC""", (uid,))
+        cur = await db.execute("""SELECT b.id,b.amount_minor,b.currency,c.name,
+                    COALESCE(SUM(t.amount_minor),0) AS spent_minor
+            FROM budgets b
+            LEFT JOIN categories c ON c.id=b.category_id AND c.user_id=b.user_id
+            LEFT JOIN transactions t ON t.user_id=b.user_id AND t.category_id=b.category_id
+                AND t.currency=b.currency AND t.type='expense'
+                AND t.created_at>=? AND t.created_at<?
+            WHERE b.user_id=?
+            GROUP BY b.id,b.amount_minor,b.currency,c.name
+            ORDER BY b.id DESC""", (start, end, uid))
         budgets = await cur.fetchall()
-    stats = await get_stats(uid, month_start())
     visible, page, pages = page_parts(budgets, page)
     text = f"🎯 <b>Бюджеты на месяц · {page+1}/{pages}</b>\n\n"
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="➕ Установить или изменить", callback_data="budget_cats_0"))
-    fx = FxReport()
-    for bid, amount, cur, name in visible:
+    for bid, limit_minor, cur, name, spent_minor in visible:
+        amount = Decimal(limit_minor or 0) / 100
+        spent = Decimal(spent_minor) / 100
         text += f"{html.escape(name or 'Без категории')} · лимит {fmt(amount,cur)}\n"
-        try:
-            spent = sum([await fx.cents(r[1], r[2], cur) for r in stats
-                         if r[4] == "expense" and r[6] == name]) / 100
-            text += f"Потрачено {fmt(spent,cur)}\n"
-            if amount > 0:
-                text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
-        except RateMissing as exc:
-            text += f"{exc}\n\n"
+        text += f"Потрачено {fmt(spent,cur)}\n"
+        if amount > 0:
+            text += f"{bar(spent,amount)} ({spent/amount*100:.0f}%)\n\n"
         kb.row(InlineKeyboardButton(text=f"🗑 Удалить #{bid}", callback_data=f"delbudget_{bid}"))
     if not budgets:
         text += "Бюджеты пока не установлены."
+    else:
+        text += "Учитываются только расходы в валюте бюджета."
     add_pager(kb, "budgets", page, pages)
-    return text + fx.note(), kb.as_markup()
+    return text, kb.as_markup()
 
 
 async def budget_categories_view(uid, page=0):
