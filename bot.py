@@ -1,4 +1,6 @@
 import os
+import sys
+import miniapp
 import delivery
 import money
 from decimal import Decimal, ROUND_HALF_UP
@@ -54,6 +56,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USE_POSTGRES = bool(DATABASE_URL)
 REQUIRE_POSTGRES = os.getenv("REQUIRE_POSTGRES", "").lower() in {"1", "true", "yes"}
 BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "")
+MINI_READY = False
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 PORT = int(os.getenv("PORT", 10000))
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
@@ -279,6 +282,10 @@ def sparkline(values):
     if hi == lo:
         return blocks[3] * len(values)
     return "".join(blocks[round((v - lo) / (hi - lo) * 7)] for v in values)
+
+
+class BatchState(StatesGroup):
+    review = State()
 
 
 class PriceState(StatesGroup):
@@ -1037,7 +1044,7 @@ def clean_ai_category(text):
     return re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9 &\-]", "", text or "").strip()[:40]
 
 
-async def ai_category(text, categories, typ):
+async def ai_category(text, categories, typ, *, fallback=True):
     names = [c["name"] for c in categories]
     prompt = (f"Операция: {text}\nТип: {typ}\nСуществующие категории: {', '.join(names)}\n"
               "Выбери самую подходящую категорию. Если ни одна не подходит, придумай новую "
@@ -1046,7 +1053,7 @@ async def ai_category(text, categories, typ):
     if answer:
         exact = next((n for n in names if n.lower() == answer.lower()), None)
         return exact or answer
-    return heuristic_category(text, names, typ)
+    return heuristic_category(text, names, typ) if fallback else None
 
 
 def heuristic_category(text, names, typ):
@@ -1339,18 +1346,41 @@ async def process_expense_input(m, text, state=None):
 
     async def classify(item):
         category = quick_category(item["description"], categories, "expense", rules)
+        unsure = False
         if not category:
             async with semaphore:
-                category = await ai_category(item["description"], categories, "expense")
-        return {**item, "category": category}
+                if state is None:
+                    category = await ai_category(item["description"], categories, "expense")
+                else:
+                    category = await ai_category(item["description"], categories, "expense", fallback=False)
+                if not category:
+                    category = heuristic_category(item["description"], [c["name"] for c in categories], "expense")
+                    unsure = True
+        return {**item, "category": category, "unsure": unsure}
 
     classified = await asyncio.gather(*(classify(item) for item in items))
-    saved = await save_expense_batch(uid, classified, user["currency"])
+    if state is not None and any(x["unsure"] for x in classified):
+        ticket = secrets.token_hex(8)
+        await state.clear()
+        await state.set_state(BatchState.review)
+        await state.update_data(batch_items=classified, ticket=ticket, currency=user["currency"])
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Сохранить список", callback_data=f"review_{ticket}_yes")
+        kb.button(text="Отмена", callback_data=f"review_{ticket}_no")
+        lines = ["Проверь категории. Пока ничего не записано."]
+        for item in classified:
+            lines.append(f"{html.escape(item['description'][:45])} · {fmt(item['amount'], user['currency'])} · {html.escape(item['category'])}")
+        return await receipt(m, "\n".join(lines), reply_markup=kb.as_markup())
+    await commit_list(m, uid, classified, user["currency"])
+
+
+async def commit_list(m, uid, classified, currency):
+    saved = await save_expense_batch(uid, classified, currency)
     total = money.total(item["amount"] for item in saved)
     lines = [f"✅ <b>Добавлено расходов: {len(saved)}</b>",
-             f"Всего: <b>{fmt(total, user['currency'])}</b>", ""]
+             f"Всего: <b>{fmt(total, currency)}</b>", ""]
     for item in saved:
-        lines.append(f"• {html.escape(item['description'])} — {fmt(item['amount'], user['currency'])} "
+        lines.append(f"• {html.escape(item['description'])} — {fmt(item['amount'], currency)} "
                      f"· {html.escape(item['category'])}")
     kb = InlineKeyboardBuilder()
     kb.button(text="📋 Изменить или удалить", callback_data="page_recent_0")
@@ -1994,6 +2024,12 @@ async def page_handler(c: CallbackQuery, state: FSMContext):
 
 # ---------------- Команды ----------------
 
+async def cmd_app(m: Message):
+    if not MINI_READY or not WEBHOOK_URL.startswith("https://") or m.chat.type != "private":
+        return await m.answer("Открой приложение в личном чате с ботом на сервере.")
+    await m.answer("Money Wealth", reply_markup=miniapp.launch_keyboard(WEBHOOK_URL))
+
+
 async def cmd_start(m: Message, state: FSMContext):
     if state is not None:
         await state.clear()
@@ -2368,6 +2404,15 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
     data = c.data
     uid = c.from_user.id
     await answer_callback(c)
+    if data.startswith("review_"):
+        _, ticket, decision = data.split("_")
+        draft = await state.get_data()
+        if await state.get_state() != BatchState.review.state or ticket != draft.get("ticket"):
+            return await c.message.answer("Этот список уже закрыт.")
+        await state.clear()
+        if decision != "yes":
+            return await receipt(c.message, "Список отменён.", edit=True)
+        return await commit_list(c.message, uid, draft["batch_items"], draft["currency"])
     if data.startswith("miss_"):
         return await review_recurring(c, uid)
     if data.startswith("batch_"):
@@ -2786,6 +2831,8 @@ async def voice_handler(m: Message, state: FSMContext):
 async def text_handler(m: Message, state: FSMContext):
     if m.text.startswith("/"):
         return
+    if await state.get_state() == BatchState.review.state:
+        return await m.answer("Сначала сохрани список или отмени его через /cancel.")
     if await state.get_state() == PriceState.choosing.state:
         typ = (await state.get_data())["typ"]
         await state.clear()
@@ -3052,6 +3099,7 @@ def build_router():
     router = Router()
     router.message.middleware(MenuMiddleware())
     router.message.register(cmd_start, CommandStart())
+    router.message.register(cmd_app, Command("app"))
     router.message.register(cmd_help, Command("help"))
     router.message.register(cmd_balance, F.text == "💳 Баланс")
     router.message.register(cmd_savings, F.text == "🏦 Накопления")
@@ -3105,6 +3153,7 @@ async def recent_view_message(m: Message):
 
 
 async def main():
+    global MINI_READY
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
     if REQUIRE_POSTGRES and not USE_POSTGRES:
@@ -3113,6 +3162,7 @@ async def main():
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="app", description="Открыть Money Wealth"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
     ])
@@ -3136,6 +3186,12 @@ async def main():
             log.info("PostgreSQL webhook inbox ready")
             app["inbox"] = inbox
             app["workers"] = [asyncio.create_task(inbox.run()) for _ in range(2)]
+        if durable and os.getenv("MINI_APP_ENABLED", "1").lower() not in ("0", "false", "off"):
+            try:
+                await asyncio.wait_for(miniapp.install(app, sys.modules[__name__]), timeout=20)
+                MINI_READY = True
+            except Exception as exc:
+                log.error("Mini App unavailable: %s", type(exc).__name__)
         app.router.add_get("/", health)
         app.router.add_get("/health", health)
         app.router.add_post("/webhook", telegram_webhook)
@@ -3144,6 +3200,16 @@ async def main():
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
         log.info("Webhook server started on port %s", PORT)
+        if durable and WEBHOOK_URL.startswith("https://"):
+            try:
+                if MINI_READY:
+                    await miniapp.enable_menu(bot, WEBHOOK_URL)
+                    log.info("Mini App menu enabled")
+                else:
+                    from aiogram.types import MenuButtonCommands
+                    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+            except Exception as exc:
+                log.warning("Mini App menu unavailable: %s", type(exc).__name__)
         await asyncio.Event().wait()
     else:
         await bot.delete_webhook(drop_pending_updates=False)
