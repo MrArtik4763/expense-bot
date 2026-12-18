@@ -5,3 +5,4 @@ __pycache__/
 expenses.db
 expenses.db-*
 .pytest_cache/
+expenses_backup_*.json

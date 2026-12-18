@@ -15,6 +15,7 @@ import time
 from calendar import monthrange
 import asyncio
 import hmac
+import hashlib
 import secrets
 import logging
 import aiosqlite
@@ -607,9 +608,7 @@ async def init_db():
         await db.commit()
 
 
-async def init_postgres():
-    async with db_connect() as db:
-        await db.executescript("""
+POSTGRES_SCHEMA = """
         CREATE TABLE IF NOT EXISTS telegram_updates(
             update_id BIGINT PRIMARY KEY, received_at TEXT, processed_at TEXT);
         CREATE TABLE IF NOT EXISTS users(
@@ -654,7 +653,12 @@ async def init_postgres():
             ADD COLUMN IF NOT EXISTS digest_time TEXT DEFAULT '21:00',
             ADD COLUMN IF NOT EXISTS last_digest TEXT;
         ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS goal_id INTEGER;
-        """)
+        """
+
+
+async def init_postgres():
+    async with db_connect() as db:
+        await db.executescript(POSTGRES_SCHEMA)
 
 
 async def import_sqlite_if_empty():
@@ -2427,7 +2431,8 @@ async def cmd_reminders(m: Message, uid=None):
 async def cmd_backup(m: Message):
     if not BACKUP_CHAT_ID or str(m.from_user.id) != str(BACKUP_CHAT_ID):
         return await m.answer("Резервные копии доступны владельцу после настройки BACKUP_CHAT_ID.")
-    await send_backup(m.bot)
+    if not await send_backup(m.bot):
+        await m.answer("Не удалось отправить резервную копию. Проверь настройки и повтори позже.")
 
 
 # ---------------- Callbacks ----------------
@@ -3096,18 +3101,29 @@ async def backup_loop(bot):
         await send_backup(bot)
 
 
-async def build_postgres_backup():
-    """Consistent business snapshot. Never export Telegram payloads or dialog drafts."""
-    result = {"version": 2, "database": "postgresql", "exported_at": now(), "tables": {}}
+def backup_columns():
     fields = {table: columns + tuple(f + "_minor" for f in money.FIELDS.get(table, ()))
               for table, columns in TABLE_COLUMNS.items()}
     fields.update(expense_batches=("txid", "batch"), recurring_runs=("rule_id", "due", "status"),
                   recurring_anchors=("rule_id", "day_no"))
+    return fields
+
+
+def snapshot_checksum(tables):
+    payload = json.dumps(tables, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+async def build_postgres_backup():
+    """Consistent business snapshot. Never export Telegram payloads or dialog drafts."""
+    result = {"version": 2, "database": "postgresql", "exported_at": now(), "tables": {}}
+    fields = backup_columns()
     pool = await get_pg_pool()
     async with pool.acquire() as db, db.transaction(isolation="repeatable_read", readonly=True):
         for table, columns in fields.items():
             rows = await db.fetch(f"SELECT {','.join(columns)} FROM {table}")
             result["tables"][table] = [dict(row) for row in rows]
+    result["tables_sha256"] = snapshot_checksum(result["tables"])
     return json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -3128,8 +3144,10 @@ async def send_backup(bot):
             filename = f"expenses_backup_{today()}.db"
         await bot.send_document(int(BACKUP_CHAT_ID), BufferedInputFile(content, filename=filename),
                                 caption=f"Резервная копия {now()}")
-    except Exception:
-        log.exception("backup")
+    except Exception as exc:
+        log.error("Backup failed: %s", type(exc).__name__)
+        return False
+    return True
 
 
 # ---------------- Webhook ----------------
