@@ -130,3 +130,17 @@ form button.primary,dialog button.danger,.full{width:100%}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 .sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .amount,.stat b,.box,.name{overflow-wrap:anywhere}
+
+.net,.selection{padding:9px 14px;background:var(--soft);border-radius:15px;margin-top:9px;font-size:14px;overflow-wrap:anywhere}
+.selection{margin-bottom:10px}
+.selection button{flex:none}
+.net strong{text-align:right}
+.round,.month button,.chip,.title .link,.legend button{min-height:44px}
+.round,.month button{width:44px}
+.month button:nth-child(2){font-weight:650;font-size:16px;text-transform:capitalize}
+.chart button:not(:disabled){position:relative}
+.chart button:not(:disabled):after{position:absolute;content:"";bottom:0;left:-1px;right:-1px;min-height:44px;height:100%}
+body:has(dialog[open]){overflow:hidden}
+dialog{max-height:min(92dvh,calc(var(--tg-viewport-height,100dvh) - var(--top)))}
+.navbtn{min-width:0}
+@media(max-width:365px){.navbtn{font-size:9.5px}.tools{gap:4px}.brand{gap:5px}}

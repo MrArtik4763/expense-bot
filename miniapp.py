@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from aiohttp import web
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, MenuButtonWebApp, WebAppInfo
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
 import delivery
 from mini_auth import InitDataError, validate_init_data
@@ -26,11 +26,6 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Re
 def launch_keyboard(url):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
         text="Открыть приложение", web_app=WebAppInfo(url=url.rstrip("/") + "/app/"))]])
-
-
-async def enable_menu(bot, url):
-    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
-        text="Финансы", web_app=WebAppInfo(url=url.rstrip("/") + "/app/")))
 
 
 class Invalid(Exception):
@@ -121,6 +116,11 @@ async def history(db, uid, body, size=30):
         _, start, end = period(body["month"])
         add("created_at>=?",start)
         add("created_at<?",end)
+    if body.get("day"):
+        day = label(body["day"], 10)
+        require(date.fromisoformat(day).isoformat() == day and day[:7] == body.get("month"))
+        add("created_at>=?", day)
+        add("created_at<?", str(date.fromisoformat(day) + timedelta(days=1)))
     for column in ("type","currency","category_id"):
         if body.get(column):
             add(f"{column}=?", number(body[column]) if column=="category_id" else label(body[column],12))

@@ -109,6 +109,10 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
             SELECT 101,i,'BYN','expense','2026-03-05 10:00:00' FROM generate_series(1,33) i""")
         first=await self.call("history",month="2026-03")
         self.assertTrue(first["more"])
+        daily=await self.call("history",month="2026-03",day="2026-03-05")
+        self.assertEqual(len(daily["items"]),30)
+        self.assertFalse((await self.call("history",month="2026-03",day="2026-03-06"))["items"])
+        await self.call("history",month="2026-03",day="2026-04-04",status=400)
         last=first["items"][-1]
         second=await self.call("history",month="2026-03",after=[last["created_at"],last["id"]])
         self.assertEqual(len(second["items"]),3)

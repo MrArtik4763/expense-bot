@@ -346,3 +346,39 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("recurring_runs", tables)
         self.assertNotIn("bot_jobs", tables)
         self.assertNotIn("bot_dialogs", tables)
+
+    async def test_mobile_controls(self):
+        async def drain():
+            while await self.q.step():
+                pass
+            return self.tg.session.call_args.args[1]
+
+        await self.send(1, 1, "Кофе 4")
+        await drain()
+        await self.send(2, 2, "💰 Доход")
+        await drain()
+        with patch.multiple(bot, MINI_READY=True, WEBHOOK_URL="https://example.org"):
+            await self.send(3, 3, "⚙ Меню")
+            menu = (await drain()).reply_markup.inline_keyboard
+            self.assertEqual(menu[-1][0].web_app.url, "https://example.org/app/")
+            self.assertFalse(any(b.web_app for row in bot.main_menu_kb().inline_keyboard for b in row))
+        for i, action in enumerate(("balance", "recent", "stats", "income", "expense", "keyboard"), 4):
+            self.assertTrue(any(b.callback_data == "menu_"+action for row in menu for b in row))
+            data = {"update_id":i, "callback_query":{
+                "id":str(i), "chat_instance":"test", "data":"menu_"+action,
+                "from":{"id":101,"first_name":"User","is_bot":False},
+                "message":{"chat":{"type":"private","id":101},"message_id":50,
+                           "date":1780000000,"from":{"id":123456,"first_name":"Test","is_bot":True}}}}
+            await self.q.accept(data, bot.Update.model_validate(data,context={"bot":self.tg}), bot.now())
+            response = await drain()
+            if action == "balance":
+                self.assertIn("4,00",response.text)
+            if action == "recent":
+                self.assertIn("Кофе",response.text)
+            if action == "keyboard":
+                self.assertTrue(response.reply_markup.is_persistent)
+        await self.send(10, 10, "/menu")
+        self.assertTrue((await drain()).reply_markup.inline_keyboard)
+        await self.send(11, 11, "/keyboard")
+        self.assertTrue((await drain()).reply_markup.is_persistent)
+        self.assertEqual(await self.count(), 1)

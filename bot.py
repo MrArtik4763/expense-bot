@@ -88,7 +88,7 @@ MAIN_KB = ReplyKeyboardMarkup(keyboard=[
     [KeyboardButton(text="💸 Расход"), KeyboardButton(text="💰 Доход")],
     [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
     [KeyboardButton(text="📋 Операции"), KeyboardButton(text="⚙️ Меню")],
-], resize_keyboard=True)
+], resize_keyboard=True, is_persistent=True, one_time_keyboard=False)
 
 # Старая клавиатура оставлена для совместимости с уже открытыми чатами.
 SAVINGS_KB = ReplyKeyboardMarkup(keyboard=[
@@ -346,7 +346,10 @@ class MenuMiddleware(BaseMiddleware):
                     "➕ Пополнить", "➖ Снять", "🎯 Цели", "📈 Диаграммы",
                     "📋 История", "📥 Excel накоплений", "❌ Отмена",
                     "📋 Операции", "⚙️ Меню"}
-            if event.text in menu:
+            labels = {v.replace("\ufe0f", ""): v for v in menu}
+            label = labels.get(event.text.strip().replace("\ufe0f", ""))
+            if label:
+                event = event.model_copy(update={"text": label}).as_(event.bot)
                 await data["state"].clear()
         return await handler(event, data)
 
@@ -1769,9 +1772,12 @@ async def build_excel(uid, savings_only=False):
 # ---------------- Кнопочное меню и страницы ----------------
 
 
-def main_menu_kb():
+def main_menu_kb(private=False):
     kb = InlineKeyboardBuilder()
     for text, data in [
+        ("💸 Расход", "menu_expense"), ("💰 Доход", "menu_income"),
+        ("💳 Баланс", "menu_balance"), ("📊 Статистика", "menu_stats"),
+        ("📋 Операции", "menu_recent"), ("⌨️ Клавиатура", "menu_keyboard"),
         ("🏦 Накопления", "menu_savings"), ("🎯 Бюджеты", "menu_budgets"),
         ("🔁 Регулярные", "menu_recurring"), ("📂 Категории", "menu_categories"),
         ("🔍 Поиск", "menu_search"), ("📥 Excel", "menu_excel"),
@@ -1780,6 +1786,8 @@ def main_menu_kb():
     ]:
         kb.button(text=text, callback_data=data)
     kb.adjust(2)
+    if private and MINI_READY:
+        kb.row(miniapp.launch_keyboard(WEBHOOK_URL).inline_keyboard[0][0])
     return kb.as_markup()
 
 
@@ -2060,14 +2068,25 @@ async def cmd_help(m: Message):
 • Голосом: отправь voice с суммой и описанием
 • «📋 Операции» — изменение и удаление без команд
 • «⚙️ Меню» — поиск, Excel, накопления, бюджеты и настройки
+• /menu — кнопки прямо под сообщением
+• /keyboard — вернуть клавиатуру
+• /app — открыть приложение
 • /cancel — отменить текущий ввод
 
 Если в одной строке списка ошибка, бот не сохранит весь список и покажет, что исправить.""",
-                   reply_markup=main_menu_kb())
+                   reply_markup=main_menu_kb(m.chat.type == "private"))
 
 
-async def cmd_menu(m: Message):
-    await m.answer("⚙️ <b>Меню</b>", reply_markup=main_menu_kb())
+async def cmd_keyboard(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Клавиатура включена. Если она скрыта, нажми значок клавиатуры у поля ввода или /menu.",
+                   reply_markup=MAIN_KB)
+
+
+async def cmd_menu(m: Message, state: FSMContext = None):
+    if state:
+        await state.clear()
+    await m.answer("⚙️ <b>Меню</b>", reply_markup=main_menu_kb(m.chat.type == "private"))
 
 
 async def cmd_search(m: Message, state: FSMContext):
@@ -2078,11 +2097,12 @@ async def cmd_search(m: Message, state: FSMContext):
     await m.answer("🔍 Введи слово или часть описания операции:", reply_markup=kb.as_markup())
 
 
-async def cmd_balance(m: Message):
-    user = await get_user(m.from_user.id)
+async def cmd_balance(m: Message, uid=None):
+    uid = uid or m.from_user.id
+    user = await get_user(uid)
     if not user:
-        return await cmd_start(m, None)
-    totals = await balance_totals(m.from_user.id)
+        return await m.answer("Для начала нажми /start.")
+    totals = await balance_totals(uid)
     data = defaultdict(lambda: {"income": 0, "expense": 0})
     for typ, cur, amount in totals:
         data[cur][typ] += amount
@@ -2439,8 +2459,23 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
     if data == "cancel_fsm":
         await state.clear()
         return await c.message.answer("Действие отменено.", reply_markup=MAIN_KB)
+    if data.startswith("menu_"):
+        await state.clear()
     if data == "menu_main":
-        return await c.message.answer("⚙️ <b>Меню</b>", reply_markup=main_menu_kb())
+        return await cmd_menu(c.message)
+    if data == "menu_keyboard":
+        return await cmd_keyboard(c.message, state)
+    if data == "menu_income":
+        return await cmd_income(c.message, state)
+    if data == "menu_expense":
+        return await cmd_expense(c.message, state)
+    if data == "menu_stats":
+        return await cmd_stats(c.message)
+    if data == "menu_balance":
+        return await cmd_balance(c.message, uid)
+    if data == "menu_recent":
+        text, kb = await recent_view(uid, 0)
+        return await c.message.answer(text, reply_markup=kb)
     if data == "menu_savings":
         return await cmd_savings(c.message, uid)
     if data == "menu_budgets":
@@ -3097,8 +3132,10 @@ async def telegram_webhook(request):
 
 def build_router():
     router = Router()
-    router.message.middleware(MenuMiddleware())
+    router.message.outer_middleware(MenuMiddleware())
     router.message.register(cmd_start, CommandStart())
+    router.message.register(cmd_menu, Command("menu"))
+    router.message.register(cmd_keyboard, Command("keyboard"))
     router.message.register(cmd_app, Command("app"))
     router.message.register(cmd_help, Command("help"))
     router.message.register(cmd_balance, F.text == "💳 Баланс")
@@ -3161,7 +3198,9 @@ async def main():
     await init_db()
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     await bot.set_my_commands([
-        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="menu", description="Все кнопки в чате"),
+        BotCommand(command="keyboard", description="Вернуть клавиатуру"),
+        BotCommand(command="start", description="Начать"),
         BotCommand(command="app", description="Открыть Money Wealth"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
@@ -3202,14 +3241,11 @@ async def main():
         log.info("Webhook server started on port %s", PORT)
         if durable and WEBHOOK_URL.startswith("https://"):
             try:
-                if MINI_READY:
-                    await miniapp.enable_menu(bot, WEBHOOK_URL)
-                    log.info("Mini App menu enabled")
-                else:
-                    from aiogram.types import MenuButtonCommands
-                    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+                from aiogram.types import MenuButtonCommands
+                await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+                log.info("Chat commands enabled, Mini App ready=%s", MINI_READY)
             except Exception as exc:
-                log.warning("Mini App menu unavailable: %s", type(exc).__name__)
+                log.warning("Chat commands unavailable: %s", type(exc).__name__)
         await asyncio.Event().wait()
     else:
         await bot.delete_webhook(drop_pending_updates=False)

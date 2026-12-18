@@ -64,11 +64,12 @@ function month(){
 function analytics(){
  const a=d.amounts;
  const values=Array.from({length:new Date(...d.month.split('-').map(Number),0).getDate()},(_,i)=>d.daily[d.month+'-'+String(i+1).padStart(2,'0')]?.expense||0);
- return title('Расходы по дням')+`<div class="box"><b id="day">За месяц · ${money(a.expense)}</b><div class="chart">${values.map((v,i)=>`<button data-a="day:${i+1}" aria-label="${i+1} число, ${money(v)}" ${v?'':'disabled'} style="height:${v*100/Math.max(1,...values)}%"></button>`).join('')}</div><small class="between"><span>1</span>15<span>${values.length}</span></small>
+ return title('Расходы по дням')+`<div class="box"><b id="day">За месяц · ${money(a.expense)}</b><p class="note">Нажмите на столбец, чтобы открыть расходы за день.</p><div class="chart">${values.map((v,i)=>`<button data-a="day:${i+1}" aria-label="${i+1} число, ${money(v)}" ${v?'':'disabled'} style="height:${v*100/Math.max(1,...values)}%"></button>`).join('')}</div><small class="between"><span>1</span>15<span>${values.length}</span></small>
  <p class="note">Расходы за весь прошлый месяц · ${money(a.previous_expense)}<br>Доходы · ${money(a.previous_income)}</p></div>`;
 }
 function summary(){
  return month()+`<div class="grid">${['expense','income'].map((k,i)=>`<div class="stat ${k}"><div class="inline">${icon(6+i)}${i?'Доходы':'Расходы'}</div><b>${money(d.amounts[k])}</b></div>`).join('')}</div>`+
+ `<div class="between net"><span>Итог месяца</span><strong class="${d.amounts.income<d.amounts.expense?'warning':'positive'}">${money(d.amounts.income-d.amounts.expense)}</strong></div>`+
  (page?analytics():'')+`<div class="split"><div>${title('Категории',page?'':btn('tab:3','Аналитика'))+donut()}</div><div>${page?title('Крупные расходы')+rows(d.top):title('Последние',btn('group:0','Все операции'))+rows(d.recent.items)}</div></div>`;
 }
 
@@ -92,18 +93,44 @@ function historyView(){
  return addButtons()+month()+`<form id="filters" class="filters"><input name="search" value="${esc(filters.search)}" placeholder="Поиск по описанию" maxlength="100">
  <select aria-label="Тип" name="type">${opts([['','Все типы'],['expense','Расход'],['income','Доход']],filters.type)}</select>
  <select aria-label="Категория" name="category_id">${opts([['','Все категории'],...cats()],filters.category_id)}</select>
- <button class="secondary">Найти</button></form><div id="results"></div>`;
+ <button class="secondary">Найти</button></form><div id="selected"></div><div id="results"></div>`;
 }
 async function search(more=false){
  const serial=++epoch;
+ $('#selected').innerHTML=historyStatus();
+ if(!more)$('#results').innerHTML=empty('Загружаем операции…');
  const last=more&&hist.items.at(-1);
- const result=await api({action:'history',month:filters.all?undefined:d.month,currency:d.currency,...filters,after:last?[last.created_at,last.id]:undefined});
+ let result;
+ try{result=await api({action:'history',month:filters.all?undefined:d.month,currency:d.currency,...filters,after:last?[last.created_at,last.id]:undefined})}
+ catch(err){
+  if(serial===epoch)$('#results').innerHTML=empty(esc(err.message))+btn('retry','Повторить поиск','secondary full');
+  return;
+ }
  if(serial!==epoch)return;
  if(last)result.items.unshift(...hist.items);
  hist=result;
  $('#results').innerHTML=rows(hist.items)+(hist.more?btn('more','Показать ещё','secondary full'):'');
 }
+const back=tg?.isVersionAtLeast?.('6.1')?tg.BackButton:null;
+let returnPage=0;
+function syncBack(){
+ if(!back)return;
+ if(sheet.open||page)back.show();else back.hide();
+}
+sheet.addEventListener('close',syncBack);
+back?.onClick(()=>{
+ if(busy)return;
+ if(sheet.open)return sheet.close();
+ click('tab',String(returnPage));
+});
+function historyStatus(){
+ const f=filters;
+ const tags=[f.day&&f.day.split('-').reverse().join('.'),f.type&& (f.type==='expense'?'Расходы':'Доходы'),f.category_id?cat(f.category_id):'',esc(f.search)].filter(Boolean);
+ return tags.length||f.all?`<div class="between selection"><span>${tags.join(' · ')||'Всё время'}</span>${btn('reset','Сбросить')}</div>`:'';
+}
 function render(){
+ syncBack();
+
  nav.innerHTML=tabs.map((t,i)=>`<button class="navbtn" data-a="tab:${i}" ${i===page?'aria-current="page"':''}>${icon(i)}${t}</button>`).join('');
  root.innerHTML=`<header>${page?'<h1>'+tabs[page]+'</h1>':'<div class="brand">'+logo+'Money Wealth</div>'}<div class="tools">${btn('currency',d.currency+' ⌄','chip')}${btn('refresh',icon(5)+'<span class="sr">Обновить</span>','round')}</div></header>`+
  [()=>hero()+summary(),historyView,plans,summary,settings][page]();
@@ -121,7 +148,7 @@ const price=(v,c=d.currency)=>`<label>Сумма, ${c}<input class="price" input
 function modal(t,fields,data,remove,submit='Сохранить'){
  sheet.innerHTML=title(t,btn('close','✕','round'))+`<form>${fields}<div class="error" role="alert"></div><button class="primary">${submit}</button></form>`+
  (remove?btn('remove','Удалить','danger'):'');
- sheet.showModal();
+ sheet.showModal();syncBack();
  let key,previous;
  const form=sheet.querySelector('form');
  sheet.oncancel=e=>{if(busy)e.preventDefault()};
@@ -139,7 +166,7 @@ function modal(t,fields,data,remove,submit='Сохранить'){
    if(body.category_id)body.category_id=Number(body.category_id);
    const payload=JSON.stringify(body);
    if(previous!==payload){key=crypto.randomUUID();previous=payload}
-   busy=true;form.querySelector('button').disabled=true;
+   busy=true;form.querySelector('button.primary').disabled=true;
    await api({...body,request_id:key});
    sheet.close();toast('Готово');
    if(body.action==='removeCategory')filters={};
@@ -148,7 +175,7 @@ function modal(t,fields,data,remove,submit='Сохранить'){
   }catch(err){
    if(sheet.open)sheet.querySelector('.error').textContent=err.message;
    else toast('Обновите данные · '+err.message);
-  }finally{busy=false;form.querySelector('button').disabled=false}
+  }finally{busy=false;form.querySelector('button.primary').disabled=false}
  };
 }
 async function click(a,id){
@@ -156,24 +183,32 @@ async function click(a,id){
  const find=arr=>arr.find(x=>x.id==id);
  if(a==='close')return sheet.close();
  if(a==='refresh')return refresh();
- if(a==='tab'||a==='group'){
-  ++epoch;page=a==='group'?1:Number(id);filters=a==='group'&&Number(id)?{category_id:Number(id)}:{};
+ if(a==='reset'){filters={};return render()}
+ if(a==='day'||a==='group'||a==='tab'){
+  returnPage=a==='tab'?0:page;
+  ++epoch;filters={};
+  if(a==='day')filters={type:'expense',day:d.month+'-'+id.padStart(2,'0')};
+  if(a==='group'&&Number(id))filters={category_id:Number(id)};
+  page=a==='tab'?Number(id):1;
   render();window.scrollTo(0,0);return;
  }
+ if(a==='retry')return search();
  if(a==='more')return search(true);
  if(a==='eye'){hidden=!hidden;return render()}
- if(a==='day')return $('#day').textContent=id+' число · '+money(d.daily[d.month+'-'+id.padStart(2,'0')].expense);
  if(a==='prev'||a==='next'){
   const date=new Date(d.month+'-01T00:00Z');date.setUTCMonth(date.getUTCMonth()+(a==='prev'?-1:1));
-  filters.all=false;return refresh(date.toISOString().slice(0,7));
+  delete filters.day;filters.all=false;return refresh(date.toISOString().slice(0,7));
  }
- if(a==='month')return modal('Период',`<input type="month" name="month" required min="2000-01" max="${d.today.slice(0,7)}" value="${d.month}">${page===1?select('scope','Показать',[['month','За месяц'],['all','За всё время']],'month'):''}`,v=>{filters.all=v.scope==='all';return refresh(v.month)},null,'Применить');
- if(a==='currency')return modal('Валюта просмотра',select('currency','Без пересчёта по курсу',currencies(),d.currency),v=>refresh(d.month,v.currency),null,'Показать');
- if(['expense','income','tx'].includes(a)){
-  const x=a==='tx'?find(page===1?hist.items:page===3?d.top:d.recent.items):null;
+ if(a==='month')return modal('Период',`<input type="month" name="month" required min="2000-01" max="${d.today.slice(0,7)}" value="${d.month}">${page===1?select('scope','Показать',[['month','За месяц'],['all','За всё время']],'month'):''}`,v=>{delete filters.day;filters.all=v.scope==='all';return refresh(v.month)},null,'Применить');
+ if(a==='currency')return modal('Валюта просмотра',(hidden?'':'<div class="list">'+Object.entries(d.balances).map(([k,v])=>`<div class="row between"><b>${esc(k)}</b><span>${esc(money(v,''))}</span></div>`).join('')+'</div>')+select('currency','Без пересчёта по курсу',currencies(),d.currency),v=>refresh(d.month,v.currency),null,'Показать');
+ if(['expense','income','tx','repeat'].includes(a)){
+  const x=['tx','repeat'].includes(a)?find(page===1?hist.items:page===3?d.top:d.recent.items):null;
   const type=x?.type||a;
-  return modal(type==='income'?'Доход':'Расход',price(x?.cents)+input('description','Описание',x?.description,100)+select('category_id','Категория',cats(type),x?.category_id),
-   {action:x?'edit':'add',id:x?.id,version:x?.version,type,currency:d.currency},x&&'delete');
+  const editing=a==='tx';
+  const heading=type==='income'?'Доход':'Расход';
+  const extra=editing?btn('repeat:'+x.id,'Повторить сегодня','secondary full'):'';
+  return modal((a==='repeat'?'Новая операция · ':'')+heading,extra+price(x?.cents)+input('description','Описание',x?.description,100)+select('category_id','Категория',cats(type),x?.category_id),
+   {action:editing?'edit':'add',id:editing?x.id:undefined,version:editing?x.version:undefined,type,currency:d.currency},editing&&'delete',editing?'Сохранить':'Добавить');
  }
  if(a==='budget'){
   const b=find(d.budgets);
@@ -200,7 +235,7 @@ document.addEventListener('click',e=>{
 function filter(e){
  if(e.target.id!=='filters')return;
  e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
- filters={...f,all:filters.all,category_id:Number(f.category_id)};
+ filters={...f,day:filters.day,all:filters.all,category_id:Number(f.category_id)};
  search().catch(err=>toast(err.message));
 }
 root.onsubmit=filter;
@@ -209,7 +244,7 @@ function theme(){document.documentElement.dataset.theme=tg?.colorScheme||'light'
 theme();tg?.onEvent?.('themeChanged',theme);tg?.ready();tg?.expand();
 async function start(){
  try{
-  if(!tg?.initData)throw Error('Откройте приложение через «Финансы» или команду /app в чате Telegram.');
+  if(!tg?.initData)throw Error('Откройте приложение через /menu или команду /app в чате Telegram.');
   await refresh();
  }catch(e){
   root.innerHTML=`<div class="center">${logo}<h1>Money Wealth</h1><p>${esc(e.message)}</p></div>`;
