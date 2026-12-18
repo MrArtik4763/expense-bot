@@ -196,6 +196,30 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.count(), 0)
         keyboard = self.tg.session.call_args.args[1].reply_markup.inline_keyboard
         self.assertIn("1 200,00", keyboard[0][0].text)
+        await self.confirm_twice(keyboard)
+        self.assertEqual(await self.count(), 1)
+        self.assertEqual(tuple(await self.pool.fetchrow(
+            "SELECT user_id,amount_minor,description FROM transactions")), (101, 120000, "Батон"))
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM bot_jobs"), 0)
+
+    async def test_voice_review_after_restart(self):
+        data = {"update_id": 1, "message": {"message_id": 1, "date": 1780000000,
+                "chat": {"id": 101, "type": "private"},
+                "voice": {"file_id": "test", "file_unique_id": "test", "duration": 3},
+                "from": {"id": 101, "is_bot": False, "first_name": "Test"}}}
+        await self.q.accept(data, bot.Update.model_validate(data, context={"bot": self.tg}), bot.now())
+        with patch.object(bot, "transcribe_voice", return_value=("Кофе 3 75", None)):
+            while await self.q.step():
+                pass
+        self.assertEqual(await self.count(), 0)
+        keyboard = self.tg.session.call_args.args[1].reply_markup.inline_keyboard
+        self.assertIn("3,75", keyboard[0][0].text)
+        self.assertIn("75,00", keyboard[1][0].text)
+        await self.confirm_twice(keyboard)
+        self.assertEqual(await self.count(), 1)
+        self.assertEqual(await self.pool.fetchval("SELECT amount_minor FROM transactions"), 375)
+
+    async def confirm_twice(self, keyboard):
         self.q.dp = self.dispatcher()
         for uid in [2, 3]:
             data = {"update_id": uid, "callback_query": {
@@ -206,10 +230,6 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             await self.q.accept(data, bot.Update.model_validate(data, context={"bot": self.tg}), bot.now())
             while await self.q.step():
                 pass
-        self.assertEqual(await self.count(), 1)
-        self.assertEqual(tuple(await self.pool.fetchrow(
-            "SELECT user_id,amount_minor,description FROM transactions")), (101, 120000, "Батон"))
-        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM bot_jobs"), 0)
 
     async def test_failed_input_informs_without_saving(self):
         await self.send(4, 4)

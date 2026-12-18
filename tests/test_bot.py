@@ -248,10 +248,56 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         message.voice = SimpleNamespace(file_id="voice")
         state = SimpleNamespace(get_state=AsyncMock(return_value=None), clear=AsyncMock())
         process = AsyncMock()
-        with patch.object(bot, "transcribe_voice", new=AsyncMock(return_value=("Читос 3 75", None))), \
+        with patch.object(bot, "transcribe_voice", new=AsyncMock(return_value=("Читос три рубля семьдесят пять копеек", None))), \
              patch.object(bot, "process_expense_input", new=process):
             await bot.voice_handler(message, state)
         process.assert_awaited_once_with(message, "Читос 3,75", state)
+
+    async def test_voice_review_before_recording(self):
+        message = FakeMessage()
+        message.bot = AsyncMock()
+        message.voice = SimpleNamespace(file_id="voice")
+        state = AsyncMock()
+        state.get_state.return_value = bot.IncomeState.text.state
+        for phrase, prices in [("Читос 3 75", [3.75, 75]), ("чехол iPhone 15 50", [15.50, 50]),
+                               ("пакет 50 к", [.5]), ("кофе четыре такси семь", [7])]:
+            with patch.object(bot, "transcribe_voice", return_value=(phrase, None)), patch.object(
+                    bot, "process_operation") as process:
+                await bot.voice_handler(message, state)
+                process.assert_not_awaited()
+            draft = state.update_data.call_args.kwargs
+            self.assertEqual(draft["typ"], "income")
+            self.assertEqual([opt[1] for opt in draft["options"]], prices)
+            self.assertIn(phrase, message.answers[-1][0])
+        state.get_data.return_value = draft
+        state.get_state.return_value = bot.PriceState.choosing.state
+        state.clear.reset_mock()
+        await bot.choose_price(FakeCallback(f"price_{draft['ticket']}_-1"), state)
+        state.clear.assert_not_awaited()
+        await bot.choose_price(FakeCallback(f"price_{draft['ticket']}_edit"), state)
+        state.set_state.assert_awaited_with(bot.IncomeState.text)
+
+    async def test_large_voice_and_unsupported_prices_keep_income_mode(self):
+        tg = AsyncMock()
+        tg.get_file.return_value = SimpleNamespace(file_size=1_000_001)
+        text, error = await bot.transcribe_voice(tg, "id")
+        tg.download_file.assert_not_awaited()
+        self.assertIsNone(text)
+        self.assertIn("1 МБ", error)
+        message = FakeMessage()
+        message.bot = tg
+        message.voice = SimpleNamespace(file_id="voice")
+        state = AsyncMock()
+        state.get_state.return_value = bot.IncomeState.text.state
+        for phrase in ("зарплата 10 долларов", "зарплата 2 тысячи", "премия минус пять рублей"):
+            with patch.object(bot, "transcribe_voice", return_value=(phrase, None)):
+                await bot.voice_handler(message, state)
+            self.assertIn("Ничего не записано", message.answers[-1][0])
+        with patch.object(bot, "get_user", return_value={"currency": "USD"}), patch.object(
+                bot, "transcribe_voice", return_value=("премия сто рублей", None)):
+            await bot.voice_handler(message, state)
+            self.assertIn("Ничего не записано", message.answers[-1][0])
+        state.clear.assert_not_awaited()
 
     async def test_invalid_batch_saves_nothing(self):
         message = FakeMessage()

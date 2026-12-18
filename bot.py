@@ -1124,6 +1124,9 @@ async def ai_description(text, typ):
 async def transcribe_voice(bot, file_id):
     try:
         file = await bot.get_file(file_id)
+        size = getattr(file, "file_size", None)
+        if isinstance(size, int) and size > 1_000_000:
+            return None, "Запись больше 1 МБ. Запиши короче или введи сумму текстом."
         buffer = io.BytesIO()
         await bot.download_file(file.file_path, buffer)
         audio = buffer.getvalue()
@@ -1254,7 +1257,7 @@ def price_choices(text):
     return [[name, amount] for name, amount in options if amount and len(name) <= 100]
 
 
-async def ask_price(m, typ, state, choices):
+async def ask_price(m, typ, state, choices, *, transcript=None):
     uid = m.from_user.id
     user = await get_user(uid)
     currency = user["currency"] if user else "BYN"
@@ -1269,15 +1272,21 @@ async def ask_price(m, typ, state, choices):
     kb.button(text="Отмена", callback_data=f"price_{ticket}_cancel")
     kb.adjust(1)
     label = "Доход" if typ == "income" else "Расход"
-    await receipt(m, f"{label} · Вижу несколько чисел. Выбери верную сумму. Пока ничего не записано.",
+    reason = f"Распознано: «{html.escape(transcript)}»\n" if transcript else "Вижу несколько чисел. "
+    await receipt(m, f"{label} · {reason}Выбери верную сумму. Пока ничего не записано.",
                   reply_markup=kb.as_markup())
 
 
 async def choose_price(c, state):
     draft = await state.get_data()
-    _, ticket, choice = c.data.split("_")
+    parts = c.data.split("_")
+    if len(parts) != 3:
+        return await c.message.answer("Этот выбор недоступен.")
+    _, ticket, choice = parts
     if await state.get_state() != PriceState.choosing.state or draft.get("ticket") != ticket:
         return await c.message.answer("Этот выбор уже закрыт.")
+    if choice not in ("cancel", "edit") and choice not in {str(i) for i in range(len(draft["options"]))}:
+        return await c.message.answer("Выбери сумму кнопкой под сообщением.")
     await state.clear()
     if choice == "cancel":
         return await receipt(c.message, "Отменено. Ничего не записано.", edit=True)
@@ -1308,20 +1317,23 @@ async def process_operation(m, text, typ, state=None, *, confirmed=None):
         await m.answer("Не нашёл сумму. Пример: «кофе 5,50»" if typ == "expense"
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
         return
+    description = name if confirmed else heuristic_description(text, amount, typ)
+    key = f"manual:{typ}:{label_key(description)}"
     async with db_connect() as db:
-        cur = await db.execute("""SELECT u.currency, c.id, c.name FROM users u
+        cur = await db.execute("""SELECT u.currency, c.id, c.name, r.id FROM users u
             JOIN categories c ON c.user_id=u.user_id
-            WHERE u.user_id=? AND c.type=? ORDER BY c.name""", (uid, typ))
+            LEFT JOIN rules r ON r.category_id=c.id AND r.user_id=u.user_id AND r.keyword=?
+            WHERE u.user_id=? AND c.type=? ORDER BY c.name""", (key, uid, typ))
         rows = await cur.fetchall()
     if rows:
         currency = rows[0][0]
         categories = [{"id": row[1], "name": row[2]} for row in rows]
+        match = max((row for row in rows if row[3] is not None), key=lambda row: row[3], default=None)
+        category = match[2] if match else quick_category(description, categories, typ, {})
     else:
         categories = await get_categories(uid, typ)
         currency = (await get_user(uid))["currency"]
-    description = name if confirmed else heuristic_description(text, amount, typ)
-    rules = {key: cat for _, key, cat in await rule_rows(uid, typ)}
-    category = quick_category(description, categories, typ, rules)
+        category = quick_category(description, categories, typ, {})
     if not category:
         if confirmed:
             category = await ai_category(text, categories, typ)
@@ -2891,12 +2903,33 @@ async def voice_handler(m: Message, state: FSMContext):
         log.info("Voice status cleanup: %s", type(exc).__name__)
     if error:
         return await m.answer(error)
-    await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
+    text = " ".join(text.split()).rstrip(".!?")
+    if len(text) > 250 or re.search(r"\b(?:минус|тысяч\w*|миллион\w*|миллиард\w*)\b", text, re.I):
+        return await m.answer("Ничего не записано. Введи одну положительную сумму цифрами, например «зарплата 2500».")
+    if re.search(r"[$€₴₽]|\b(?:USD|EUR|RUB|BYN|UAH|PLN|доллар\w*|евро|злот\w*|грив\w*|российск\w*|белорусск\w*)\b", text, re.I):
+        return await m.answer("В записи указана валюта. Ничего не записано. Выбери валюту в /app или введи сумму в основной валюте без её названия.")
+    if re.search(r"(?<![а-яё])(?:руб(?:ль|ля|лей)?|коп(?:ейка|ейки|еек)?)(?![а-яё])|\d\s*[рк](?![а-яё])", text, re.I):
+        user = await get_user(m.from_user.id)
+        if user and user["currency"] not in ("BYN", "RUB"):
+            return await m.answer("Основная валюта не в рублях. Ничего не записано. Выбери валюту в /app.")
     operation_text = normalize_voice_amount(text)
-    if not operation_amount(operation_text):
-        options = price_choices(text.rstrip(".!?"))
-        if options:
-            return await ask_price(m, typ, state, options)
+    amount = operation_amount(operation_text)
+    options = price_choices(text)
+    # A model number and a price can sound like rubles and kopecks.
+    split_price = re.fullmatch(r"(.+?)\s+(\d{1,12})\s+(\d{2})", text)
+    if amount and split_price:
+        options.insert(0, [split_price[1], amount])
+    if amount and re.search(r"\d\s*к\.?$", text, re.I) and not re.search(r"\d\s*р\.?\s*\d", text, re.I):
+        options = [[heuristic_description(operation_text, amount, typ), amount]]
+    if amount and not options:
+        description = heuristic_description(operation_text, amount, typ)
+        words = re.findall(r"[а-яё]+", description.lower())
+        if any(w in _SPOKEN or w in _TENS or w in _HUNDREDS for w in words):
+            options = [[description, amount]]
+    if options:
+        return await ask_price(m, typ, state, options, transcript=text)
+    await m.answer(f"🎙 Распознано: «{html.escape(text)}»")
+    if not amount:
         return await m.answer("Не удалось однозначно определить сумму. Ничего не записано. Пример «кофе 4,50».")
     await state.clear()
     if typ == "income":
@@ -2905,12 +2938,12 @@ async def voice_handler(m: Message, state: FSMContext):
         await process_expense_input(m, operation_text, state)
 
 
-async def text_handler(m: Message, state: FSMContext):
+async def text_handler(m: Message, state: FSMContext, raw_state: str | None):
     if m.text.startswith("/"):
         return
-    if await state.get_state() == BatchState.review.state:
+    if raw_state == BatchState.review.state:
         return await m.answer("Сначала сохрани список или отмени его через /cancel.")
-    if await state.get_state() == PriceState.choosing.state:
+    if raw_state == PriceState.choosing.state:
         typ = (await state.get_data())["typ"]
         await state.clear()
         return await process_operation(m, m.text, typ, state)
@@ -3095,10 +3128,57 @@ async def process_reminders(bot, current):
                 log.exception("digest")
 
 
+BACKUP_SCHEDULE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS backup_schedule(
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    due_at TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '24 hours'),
+    last_success TIMESTAMPTZ,
+    attempt TEXT
+);
+INSERT INTO backup_schedule(singleton) VALUES(TRUE) ON CONFLICT DO NOTHING;
+"""
+
+
+async def backup_if_due(bot, pool):
+    if not BACKUP_CHAT_ID:
+        return
+    # Reserve one run across workers. An interrupted attempt expires after ten minutes.
+    token = secrets.token_hex(16)
+    claimed = await pool.fetchval("""UPDATE backup_schedule
+        SET due_at=now()+interval '10 minutes', attempt=$1
+        WHERE singleton AND due_at<=now() RETURNING singleton""", token)
+    if not claimed:
+        return
+    try:
+        sent = bool(await asyncio.wait_for(send_backup(bot), timeout=300))
+    except asyncio.TimeoutError:
+        sent = False
+    await pool.execute("""UPDATE backup_schedule SET attempt=NULL,
+        last_success=CASE WHEN $2::boolean THEN now() ELSE last_success END,
+        due_at=now()+CASE WHEN $2 THEN interval '24 hours' ELSE interval '15 minutes' END
+        WHERE singleton AND attempt=$1""", token, sent)
+    log.info("Scheduled backup result=%s", "sent" if sent else "retry")
+    return sent
+
+
 async def backup_loop(bot):
+    if not BACKUP_CHAT_ID:
+        return
+    if not USE_POSTGRES:
+        while True:
+            await asyncio.sleep(24 * 3600)
+            await send_backup(bot)
+    initialized = False
     while True:
-        await asyncio.sleep(24 * 3600)
-        await send_backup(bot)
+        try:
+            pool = await get_pg_pool()
+            if not initialized:
+                await pool.execute(BACKUP_SCHEDULE_SCHEMA)
+                initialized = True
+            await backup_if_due(bot, pool)
+        except Exception as exc:
+            log.error("Backup scheduler failed: %s", type(exc).__name__)
+        await asyncio.sleep(60)
 
 
 def backup_columns():
@@ -3248,22 +3328,31 @@ async def recent_view_message(m: Message):
     await m.answer(text, reply_markup=kb)
 
 
-async def main():
-    global MINI_READY
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN")
-    if REQUIRE_POSTGRES and not USE_POSTGRES:
-        raise RuntimeError("На сервере обязателен DATABASE_URL: временный SQLite отключён для защиты данных.")
-    await init_db()
-    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    await bot.set_my_commands([
+async def register_commands(bot):
+    commands = [
         BotCommand(command="menu", description="Все кнопки в чате"),
         BotCommand(command="keyboard", description="Вернуть клавиатуру"),
         BotCommand(command="start", description="Начать"),
         BotCommand(command="app", description="Открыть Money Wealth"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить текущий ввод"),
-    ])
+    ]
+    try:
+        await bot.set_my_commands(commands)
+    except Exception as exc:
+        log.warning("Command registration failed: %s", type(exc).__name__)
+
+
+async def main():
+    global MINI_READY
+    if not TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN")
+    if REQUIRE_POSTGRES and not USE_POSTGRES:
+        raise RuntimeError("На сервере обязателен DATABASE_URL: временный SQLite отключён для защиты данных.")
+    started = time.monotonic()
+    await init_db()
+    log.info("Startup database_ms=%d", (time.monotonic() - started) * 1000)
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     durable = bool(WEBHOOK_URL and USE_POSTGRES)
     if durable:
         pool = await get_pg_pool()
@@ -3297,7 +3386,8 @@ async def main():
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", PORT)
         await site.start()
-        log.info("Webhook server started on port %s", PORT)
+        log.info("Webhook server started on port %s main_ms=%d", PORT, (time.monotonic() - started) * 1000)
+        await register_commands(bot)
         if durable and WEBHOOK_URL.startswith("https://"):
             try:
                 from aiogram.types import MenuButtonCommands
@@ -3307,6 +3397,7 @@ async def main():
                 log.warning("Chat commands unavailable: %s", type(exc).__name__)
         await asyncio.Event().wait()
     else:
+        await register_commands(bot)
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
 

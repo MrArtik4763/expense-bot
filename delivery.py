@@ -148,9 +148,12 @@ class Inbox:
                 ORDER BY ready_at,update_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED""")
             if not job:
                 return False
+            started = time.monotonic()
             try:
                 async with db.transaction():
                     await asyncio.wait_for(self.dispatch(db, job), timeout=120)
+                log.info("job=%s phase=%s result=ok elapsed_ms=%d", job["update_id"], job["phase"],
+                         (time.monotonic() - started) * 1000)
             except Exception as exc:
                 tries = job["attempts"] + 1
                 code = type(exc).__name__

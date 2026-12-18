@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 import uuid
@@ -59,6 +60,43 @@ class RestoreTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(fixture.admin.execute, f"DROP SCHEMA {self.schema} CASCADE")
         self.db = await asyncpg.connect(test_delivery.DSN, server_settings={"search_path": self.schema})
         self.addAsyncCleanup(self.db.close)
+
+    async def test_backup_survives_restart_and_parallel_workers(self):
+        pool = await bot.get_pg_pool()
+        await pool.execute(bot.BACKUP_SCHEDULE_SCHEMA)
+        tg = AsyncMock()
+        with patch.object(bot, "BACKUP_CHAT_ID", "101"), patch.object(bot, "send_backup", return_value=True) as send:
+            await bot.backup_if_due(tg, pool)
+            send.assert_not_awaited()
+            await pool.execute("UPDATE backup_schedule SET due_at=now()-interval '3 days'")
+            await pool.execute(bot.BACKUP_SCHEDULE_SCHEMA)
+            await asyncio.gather(bot.backup_if_due(tg, pool), bot.backup_if_due(tg, pool))
+            send.assert_awaited_once_with(tg)
+            self.assertTrue(await pool.fetchval("""SELECT last_success IS NOT NULL AND attempt IS NULL
+                AND due_at=last_success+interval '24 hours' FROM backup_schedule"""))
+            await pool.execute(bot.BACKUP_SCHEDULE_SCHEMA)
+            await bot.backup_if_due(tg, pool)
+            send.assert_awaited_once()
+
+    async def test_backup_retry_after_interruption(self):
+        pool = await bot.get_pg_pool()
+        await pool.execute(bot.BACKUP_SCHEDULE_SCHEMA)
+        await pool.execute("UPDATE backup_schedule SET due_at=now()-interval '1 minute', attempt='old'")
+        tg = AsyncMock()
+        with patch.object(bot, "send_backup", return_value=False) as send:
+            with patch.object(bot, "BACKUP_CHAT_ID", ""):
+                await bot.backup_if_due(tg, pool)
+                send.assert_not_awaited()
+            with patch.object(bot, "BACKUP_CHAT_ID", "101"):
+                self.assertFalse(await bot.backup_if_due(tg, pool))
+                self.assertTrue(await pool.fetchval("""SELECT last_success IS NULL AND attempt IS NULL
+                    AND due_at BETWEEN now()+interval '14 minutes' AND now()+interval '15 minutes'
+                    FROM backup_schedule"""))
+                await bot.backup_if_due(tg, pool)
+                send.assert_awaited_once()
+                await pool.execute("UPDATE backup_schedule SET due_at=now()-interval '1 minute'")
+                send.return_value = True
+                self.assertTrue(await bot.backup_if_due(tg, pool))
 
     async def test_rehearsal_commit_and_reuse(self):
         counts = await restore(self.db, self.content)
