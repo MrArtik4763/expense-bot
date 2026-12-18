@@ -154,7 +154,7 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         income = (await bot.get_categories(101, "income"))[0]
         txid = await bot.save_transaction(101, 2, "BYN", cats[0]["id"], "Батон")
         state = AsyncMock()
-        state.get_data.return_value = {"txid": txid}
+        state.get_data.return_value = {"txid": txid, "edit_version": (await bot.tx_full(101, txid))[7]}
         state.get_state.return_value = bot.EditState.text.state
         msg = FakeMessage()
         msg.text = "2,20"
@@ -162,15 +162,35 @@ class ExpenseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple((await bot.tx_full(101, txid))[1:4]), (2.2, "BYN", "Батон"))
         cb = SimpleNamespace(message=msg, from_user=msg.from_user, answer=AsyncMock(), data=f"edit_{txid}")
         await bot.callback_handler(cb, state)
+        old = state.update_data.call_args.kwargs
+        await bot.callback_handler(cb, state)
+        state.get_data.return_value = state.update_data.call_args.kwargs
+        ticket = state.get_data.return_value["edit_ticket"]
+        self.assertNotEqual(ticket, old["edit_ticket"])
+        for action in (f"recategorize_{txid}_{cats[1]['id']}_{old['edit_ticket']}",
+                       f"closeedit_{old['edit_ticket']}", f"recategorize_{txid}_{cats[1]['id']}"):
+            cb.data = action
+            state.clear.reset_mock()
+            await bot.callback_handler(cb, state)
+            state.clear.assert_not_awaited()
+            self.assertEqual((await bot.tx_full(101, txid))[5], cats[0]["name"])
         for cat in (other, income, cats[1]):
-            cb.data = f"recategorize_{txid}_{cat['id']}"
+            cb.data = f"recategorize_{txid}_{cat['id']}_{ticket}"
             await bot.callback_handler(cb, state)
             expected = cats[1] if cat == cats[1] else cats[0]
             self.assertEqual((await bot.tx_full(101, txid))[5], expected["name"])
         state.get_state.return_value = None
-        cb.data = f"recategorize_{txid}_{cats[0]['id']}"
+        cb.data = f"recategorize_{txid}_{cats[0]['id']}_{ticket}"
         await bot.callback_handler(cb, state)
         self.assertEqual((await bot.tx_full(101, txid))[5], cats[1]["name"])
+
+    async def test_health_revision(self):
+        with patch.dict(os.environ, RENDER_GIT_COMMIT="ab" * 20):
+            response = await bot.health(None)
+            self.assertEqual(response.text, "OK")
+            self.assertEqual(response.headers["X-Revision"], "ab" * 6)
+        with patch.dict(os.environ, RENDER_GIT_COMMIT="invalid"):
+            self.assertNotIn("X-Revision", (await bot.health(None)).headers)
 
     async def test_repeated_delivery(self):
         dp = AsyncMock()

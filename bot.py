@@ -796,10 +796,27 @@ async def save_expense_batch(uid, items, currency):
     return saved
 
 
+def edit_version_sql(alias="transactions"):
+    # Match the Mini App's PostgreSQL row version. SQLite has no xmin.
+    if USE_POSTGRES:
+        return f"{alias}.xmin::text"
+    fields = ("amount_minor", "currency", "description", "category_id", "type", "created_at")
+    return "json_array(" + ",".join(f"{alias}.{field}" for field in fields) + ")"
+
+
+async def edit_conflict(message, state, uid, txid):
+    await state.clear()
+    if not await tx_full(uid, txid):
+        return await receipt(message, "Операция уже удалена.")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Открыть заново", callback_data=f"edit_{txid}")
+    await receipt(message, "Операция изменилась. Твои правки не записаны.", reply_markup=kb.as_markup())
+
+
 async def tx_full(uid, txid):
     async with db_connect() as db:
-        cur = await db.execute("""SELECT t.id,t.amount,t.currency,t.description,t.type,
-            COALESCE(c.name,'Без категории'),t.created_at
+        cur = await db.execute(f"""SELECT t.id,t.amount,t.currency,t.description,t.type,
+            COALESCE(c.name,'Без категории'),t.created_at,{edit_version_sql("t")}
             FROM transactions t LEFT JOIN categories c ON c.id=t.category_id
             WHERE t.id=? AND t.user_id=?""", (txid, uid))
         return await cur.fetchone()
@@ -1463,8 +1480,13 @@ async def get_stats(uid, start, end=None):
         return await cur.fetchall()
 
 
+def week_start(current):
+    return (current - timedelta(days=6)).date().isoformat()
+
+
 async def stats_text(uid, start, title):
-    rows = await get_stats(uid, start)
+    current = local_now().date()
+    rows = await get_stats(uid, start, (current + timedelta(days=1)).isoformat())
     base = (await get_user(uid))["currency"]
     fx = FxReport()
     sums, cats, daily, original = [defaultdict(int) for _ in range(4)]
@@ -1480,7 +1502,7 @@ async def stats_text(uid, start, title):
         if typ == "expense":
             cats[cat or "Без категории"] += cents
             daily[created[:10]] += cents
-    text = f"📊 <b>{html.escape(title)}</b>\n\n"
+    text = f"📊 <b>{html.escape(title)}</b>\n{start} — {current.isoformat()}\n\n"
     if missing:
         text += "Нет курса для " + ", ".join(sorted(missing)) + ". Показываю суммы отдельно.\n"
         for (typ, cur), cents in sorted(original.items()):
@@ -2539,20 +2561,31 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         await state.set_state(CustomCatState.text)
         await state.update_data(typ=typ)
         return await c.message.answer("Введи название новой категории:")
-    if data.startswith("recategorize_"):
-        _, txid, cid = data.split("_")
-        txid, cid = int(txid), int(cid)
+    if data.startswith(("recategorize_", "closeedit_")):
+        parts = data.split("_")
         fsm = await state.get_data()
-        if fsm.get("txid") != txid or await state.get_state() != EditState.text.state:
-            return await c.message.answer("Редактирование завершено. Нажми «Изменить» ещё раз.")
+        ticket = fsm.get("edit_ticket")
+        if (not ticket or parts[-1] != ticket or await state.get_state() != EditState.text.state
+                or len(parts) != (2 if parts[0] == "closeedit" else 4)):
+            return await c.message.answer("Этот экран закрыт. Используй последнее сообщение для редактирования.")
+        if parts[0] == "closeedit":
+            await state.clear()
+            return await c.message.answer("Редактирование закрыто.")
+        txid = fsm["txid"]
+        if parts[1] != str(txid) or not re.fullmatch(r"[0-9]{1,10}", parts[2]):
+            return await c.message.answer("Проверь выбранную операцию.")
+        cid = int(parts[2])
         async with db_connect() as db:
-            cur = await db.execute("""UPDATE transactions SET category_id=?
-                WHERE id=? AND user_id=? AND EXISTS (
+            cur = await db.execute(f"""UPDATE transactions SET category_id=?
+                WHERE id=? AND user_id=? AND {edit_version_sql()}=? AND EXISTS (
                     SELECT 1 FROM categories c WHERE c.id=? AND c.user_id=?
-                    AND c.type=transactions.type)""", (cid, txid, uid, cid, uid))
+                    AND c.type=transactions.type)""", (cid, txid, uid, fsm["edit_version"], cid, uid))
             await db.commit()
-            if cur.rowcount != 1:
-                return await c.message.answer("Операция или категория недоступна.")
+        if cur.rowcount != 1:
+            current = await tx_full(uid, txid)
+            if not current or current[7] != fsm["edit_version"]:
+                return await edit_conflict(c.message, state, uid, txid)
+            return await c.message.answer("Категория недоступна.")
         await state.clear()
         tx = await tx_full(uid, txid)
         if tx:
@@ -2566,12 +2599,13 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         if not tx:
             return await c.message.answer("Операция не найдена.")
         kb = InlineKeyboardBuilder()
+        ticket = secrets.token_hex(6)
         for cat in await get_categories(uid, tx[4]):
-            kb.button(text=cat["name"], callback_data=f"recategorize_{txid}_{cat['id']}")
-        kb.button(text="Закрыть", callback_data="cancel_fsm")
+            kb.button(text=cat["name"], callback_data=f"recategorize_{txid}_{cat['id']}_{ticket}")
+        kb.button(text="Закрыть", callback_data=f"closeedit_{ticket}")
         kb.adjust(2)
         await state.set_state(EditState.text)
-        await state.update_data(txid=txid)
+        await state.update_data(txid=txid, edit_ticket=ticket, edit_version=tx[7])
         return await c.message.answer(
             f"#{txid} · {html.escape(tx[3] or '')} · {fmt(tx[1], tx[2])}\n"
             f"Сейчас: {html.escape(tx[5])}. Выбери категорию или введи новую сумму и описание. "
@@ -2599,7 +2633,7 @@ async def callback_handler(c: CallbackQuery, state: FSMContext):
         if action == "day":
             return await c.message.answer(await stats_text(uid, today(), "Сегодня"))
         if action == "week":
-            start = (local_now()-timedelta(days=7)).strftime("%Y-%m-%d")
+            start = week_start(local_now())
             return await c.message.answer(await stats_text(uid, start, "Последние 7 дней"))
         if action == "month":
             return await c.message.answer(await stats_text(uid, month_start(), month_label(month_start()[:7])))
@@ -2770,9 +2804,12 @@ async def edit_text(m: Message, state: FSMContext):
         return await m.answer("Операция уже удалена.")
     desc = tx[3] if not re.search(r"[а-яёa-z]", m.text, re.I) else heuristic_description(m.text, amount, tx[4])
     async with db_connect() as db:
-        await db.write_price("UPDATE transactions SET {price}=?,description=? WHERE id=? AND user_id=?",
-                         (amount, desc, txid, m.from_user.id), pos=0, field="amount")
+        cur = await db.write_price(
+            "UPDATE transactions SET {price}=?,description=? WHERE id=? AND user_id=? AND "
+            + edit_version_sql() + "=?", (amount, desc, txid, m.from_user.id, fsm.get("edit_version")), pos=0)
         await db.commit()
+    if cur.rowcount != 1:
+        return await edit_conflict(m, state, m.from_user.id, txid)
     await state.clear()
     await receipt(m, f"✏️ Операция #{txid} изменена: {fmt(amount, tx[2])} — {html.escape(desc or '')}",
                    reply_markup=tx_actions(txid))
@@ -3043,7 +3080,7 @@ async def process_reminders(bot, current):
             if not should or last == today():
                 continue
             try:
-                text = await stats_text(uid, today() if mode == "daily" else (current-timedelta(days=7)).strftime("%Y-%m-%d"),
+                text = await stats_text(uid, today() if mode == "daily" else week_start(current),
                                         "Дневной дайджест" if mode == "daily" else "Недельный дайджест")
                 await bot.send_message(uid, text)
                 async with db_connect() as db:
@@ -3098,7 +3135,11 @@ async def send_backup(bot):
 # ---------------- Webhook ----------------
 
 async def health(request):
-    return web.Response(text="OK")
+    revision = os.getenv("RENDER_GIT_COMMIT", "")
+    headers = {"Cache-Control": "no-store"}
+    if re.fullmatch(r"[a-f0-9]{40}", revision):
+        headers["X-Revision"] = revision[:12]
+    return web.Response(text="OK", headers=headers)
 
 
 async def telegram_webhook(request):

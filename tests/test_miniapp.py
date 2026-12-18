@@ -10,6 +10,8 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import web
 import test_delivery
+import test_bot
+from unittest.mock import AsyncMock
 import bot
 import miniapp
 
@@ -82,6 +84,59 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.fixture.count(),0)
         await bot.save_transaction(101,4,"BYN",cid,"Кофе")
         self.assertEqual((await self.call("history"))["items"][0]["cents"],400)
+
+    async def test_chat_and_miniapp_edit_conflicts(self):
+        cats = [c["id"] for c in (await self.call("overview"))["categories"] if c["type"]=="expense"]
+        txid = await bot.save_transaction(101, 2, "BYN", cats[0], "Батон")
+        cb = test_bot.FakeCallback("")
+        state = AsyncMock()
+        state.get_state.return_value = bot.EditState.text.state
+
+        async def open_editor():
+            cb.data = f"edit_{txid}"
+            await bot.callback_handler(cb, state)
+            state.get_data.return_value = state.update_data.call_args.kwargs
+            return state.get_data.return_value["edit_ticket"]
+
+        for mode, cents in (("text", 350), ("category", 450)):
+            ticket = await open_editor()
+            tx = (await self.call("history"))["items"][0]
+            await self.call("edit", **dict(tx, cents=cents, description="Хлеб"))
+            if mode == "text":
+                cb.message.text = "Булка 9"
+                await bot.edit_text(cb.message, state)
+            else:
+                cb.data = f"recategorize_{txid}_{cats[1]}_{ticket}"
+                await bot.callback_handler(cb, state)
+            self.assertIn("изменилась", cb.message.answers[-1][0])
+            updated = (await self.call("history"))["items"][0]
+            self.assertEqual((updated["cents"], updated["description"], updated["category_id"]),
+                             (cents, "Хлеб", cats[0]))
+        await open_editor()
+        cb.message.text = "5,25"
+        await bot.edit_text(cb.message, state)
+        await self.call("edit", status=409, **updated)
+        ticket = await open_editor()
+        cb.data = f"recategorize_{txid}_{cats[1]}_{ticket}"
+        await bot.callback_handler(cb, state)
+        saved = (await self.call("history"))["items"][0]
+        self.assertEqual((saved["cents"], saved["description"], saved["category_id"]), (525, "Хлеб", cats[1]))
+
+    async def test_week_includes_seven_calendar_dates(self):
+        await self.call("overview")
+        await self.pool.execute("""INSERT INTO transactions(user_id,amount_minor,currency,type,created_at)
+            VALUES (101,900,'BYN','expense','2024-02-23 23:59:59'),
+                   (101,100,'BYN','expense','2024-02-24 00:00:00'),
+                   (101,200,'BYN','expense','2024-02-29 23:59:59'),
+                   (101,400,'BYN','expense','2024-03-01 00:00:00'),
+                   (101,800,'BYN','expense','2024-03-02 00:00:00')""")
+        cb = test_bot.FakeCallback("")
+        cb.data = "stats_week"
+        with patch.object(bot, "local_now", return_value=bot.datetime(2024, 3, 1, 21)):
+            await bot.callback_handler(cb, AsyncMock())
+        report = cb.message.answers[-1][0]
+        self.assertIn("2024-02-24 — 2024-03-01", report)
+        self.assertIn(bot.fmt(7, "BYN"), report)
 
     async def test_uncategorized_expenses(self):
         snap = await self.call("overview")
