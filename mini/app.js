@@ -32,7 +32,10 @@ function toast(t){
 }
 async function api(body){
  const r=await fetch('/api/mini',{method:'POST',headers:{Authorization:'tma '+tg.initData,'Content-Type':'application/json'},body:JSON.stringify(body)});
- if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||'Сервис временно недоступен. Повторите попытку.');
+ if(!r.ok){
+  const message=(await r.json().catch(()=>({})))?.error||'Сервис временно недоступен. Повторите попытку.';
+  throw Object.assign(new Error(message),{status:r.status});
+ }
  return body.action==='export'?r.blob():r.json();
 }
 function rows(items){
@@ -259,12 +262,24 @@ root.onchange=e=>{if(e.target.tagName==='SELECT')e.target.form.requestSubmit()};
 function theme(){document.documentElement.dataset.theme=tg?.colorScheme||'light'}
 theme();tg?.onEvent?.('themeChanged',theme);tg?.ready();tg?.expand();
 async function start(){
+ let slow;
  try{
   if(!tg?.initData)throw Error('Откройте приложение через /menu или команду /app в чате Telegram.');
-  await refresh();
+  root.innerHTML=`<div class="center">${logo}<h1>Money Wealth</h1><p id="loading">Загружаем финансы…</p><div class="loader"></div></div>`;
+  const loading=$('#loading');
+  slow=setTimeout(()=>loading.textContent='Подключение занимает больше времени. Можно оставить приложение открытым.',4500);
+  // Retry only the initial overview. A write must keep its original request ID.
+  for(let attempt=0;;attempt++){
+   try{await refresh();break}
+   catch(err){
+    if(attempt>=2||![502,503,504].includes(err.status))throw err;
+    loading.textContent='Сервер запускается. Подключаемся повторно…';
+    await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)));
+   }
+  }
  }catch(e){
   root.innerHTML=`<div class="center">${logo}<h1>Money Wealth</h1><p>${esc(e.message)}</p></div>`;
-  if(tg?.initData){$('.center').insertAdjacentHTML('beforeend','<button class="primary">Повторить</button>');$('.center button').onclick=start}
- }
+  if(tg?.initData&&e.status!==401){$('.center').insertAdjacentHTML('beforeend','<button class="primary">Повторить</button>');$('.center button').onclick=start}
+ }finally{clearTimeout(slow)}
 }
 start();

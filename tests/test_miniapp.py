@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -8,12 +9,11 @@ from urllib.parse import urlencode
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
-from aiohttp import web
 import test_delivery
 import test_bot
 from unittest.mock import AsyncMock
 import bot
-import miniapp
+import ingress
 
 TEST_KEY = "1000:local-not-a-token"
 
@@ -36,8 +36,9 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         token = patch.object(bot, "TOKEN", TEST_KEY)
         token.start()
         self.addCleanup(token.stop)
-        app = web.Application()
-        await miniapp.install(app,bot)
+        self.intake = ingress.Ingress(self.pool, fixture.tg.id)
+        with patch.dict(bot.os.environ, MINI_APP_ENABLED="1"), patch.object(bot, "MINI_READY", False):
+            app = await bot.build_http_app(intake=self.intake)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -49,6 +50,32 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         result = await response.json()
         self.assertEqual(response.status,status,result)
         return result
+
+    async def test_http_during_chat_startup(self):
+        response = await self.client.get("/health")
+        self.assertEqual(response.headers["X-Chat-Ready"], "0")
+        self.assertEqual((await self.call("overview"))["amounts"]["expense"], 0)
+        headers = {"X-Telegram-Bot-Api-Secret-Token": bot.WEBHOOK_SECRET}
+        self.assertEqual((await self.client.post("/webhook", data="bad")).status, 403)
+        for invalid in [{"update_id": True}, {"update_id": 41, "message": {}}]:
+            response = await self.client.post("/webhook", json=invalid, headers=headers)
+            self.assertEqual(response.status, 400)
+        data = {"update_id": 41, "message": {"message_id": 22, "date": 1780000000,
+                "chat": {"id": 101, "type": "private"}, "text": "Кофе 4",
+                "from": {"id": 101, "is_bot": False, "first_name": "Test"}}}
+        replies = await asyncio.gather(*(self.client.post("/webhook", json=data, headers=headers)
+                                         for _ in range(5)))
+        self.assertTrue(all(r.status == 200 for r in replies))
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM bot_jobs"), 1)
+        self.assertEqual(await self.fixture.count(), 0)
+        worker = bot.delivery.Inbox(self.pool, self.fixture.tg, self.fixture.dp, self.intake)
+        self.intake.ready.set()
+        while await worker.step():
+            pass
+        self.assertEqual((await self.client.get("/health")).headers["X-Chat-Ready"], "1")
+        self.assertEqual(await self.fixture.count(), 1)
+        self.assertEqual((await self.call("overview"))["amounts"]["expense"], 400)
+        self.fixture.tg.session.assert_awaited_once()
 
     async def test_auth(self):
         for raw in ["",signed(101,1),signed(101,int(time.time())+500),signed(101).replace("101","202"),

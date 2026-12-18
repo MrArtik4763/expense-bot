@@ -7,9 +7,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from aiohttp import web
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
-import delivery
+import ingress
 from mini_auth import InitDataError, validate_init_data
 
 ROOT = Path(__file__).with_name("mini")
@@ -24,6 +23,7 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Re
 
 
 def launch_keyboard(url):
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
         text="Открыть приложение", web_app=WebAppInfo(url=url.rstrip("/") + "/app/"))]])
 
@@ -225,7 +225,7 @@ async def handle(request, core):
     require(isinstance(body,dict) and isinstance(body.get("action"),str))
     pool = await core.get_pg_pool()
     async with pool.acquire() as db, db.transaction():
-        token = delivery.connection.set(db)
+        token = ingress.connection.set(db)
         try:
             await db.execute("SELECT pg_advisory_xact_lock($1::bigint)",uid)
             profile = await db.fetchrow("SELECT * FROM users WHERE user_id=$1",uid)
@@ -252,7 +252,7 @@ async def handle(request, core):
                 require(old==fingerprint,"Запрос уже обработан. Обнови данные.",409)
             return {"ok":True}
         finally:
-            delivery.connection.reset(token)
+            ingress.connection.reset(token)
 
 
 async def install(app,core):

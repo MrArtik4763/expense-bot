@@ -5,28 +5,15 @@ import logging
 import time
 from contextvars import ContextVar
 
+from ingress import SCHEMA, connection, Ingress
+
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.methods import SendMessage, EditMessageText
 from aiogram.types import Update
 from aiogram.exceptions import TelegramBadRequest
 
 log = logging.getLogger(__name__)
-connection = ContextVar("update_connection", default=None)
 responses = ContextVar("update_responses", default=None)
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS bot_jobs (
-    update_id BIGINT PRIMARY KEY, peer BIGINT NOT NULL, payload TEXT,
-    phase TEXT NOT NULL DEFAULT 'input', attempts INTEGER NOT NULL DEFAULT 0,
-    ready_at TIMESTAMPTZ NOT NULL DEFAULT now(), created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    error_code TEXT);
-CREATE INDEX IF NOT EXISTS bot_jobs_peer ON bot_jobs(peer, update_id);
-CREATE TABLE IF NOT EXISTS bot_dialogs (
-    ident TEXT PRIMARY KEY, state TEXT, data TEXT NOT NULL DEFAULT '{}',
-    expires TIMESTAMPTZ NOT NULL DEFAULT now() + interval '24 hours');
-CREATE TABLE IF NOT EXISTS bot_message_keys (
-    bot_id BIGINT, chat_id BIGINT, message_id BIGINT, update_id BIGINT NOT NULL,
-    PRIMARY KEY(bot_id,chat_id,message_id));
-"""
 
 
 class DialogStorage(BaseStorage):
@@ -75,31 +62,14 @@ async def receipt(message, text, *, reply_markup=None, edit=False):
 
 
 class Inbox:
-    def __init__(self, pool, bot, dp):
+    def __init__(self, pool, bot, dp, ingress=None):
         self.pool, self.bot, self.dp = pool, bot, dp
-        self.wake = asyncio.Event()
+        self.ingress = ingress or Ingress(pool, bot.id)
+        self.wake = self.ingress.wake
         self.next_cleanup = 0
 
     async def accept(self, data, update, stamp):
-        msg = update.message
-        if update.callback_query:
-            msg = update.callback_query.message
-        peer = msg.chat.id if msg else update.update_id
-        async with self.pool.acquire() as db, db.transaction():
-            claimed = await db.fetchval("""INSERT INTO telegram_updates(update_id,received_at)
-                VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING update_id""", update.update_id, stamp)
-            if claimed is None:
-                return
-            if update.message and msg.message_id:
-                key = await db.fetchval("""INSERT INTO bot_message_keys VALUES($1,$2,$3,$4)
-                    ON CONFLICT DO NOTHING RETURNING update_id""",
-                    self.bot.id, peer, msg.message_id, claimed)
-                if key is None:
-                    await db.execute("UPDATE telegram_updates SET processed_at=$2 WHERE update_id=$1", claimed, stamp)
-                    return
-            await db.execute("INSERT INTO bot_jobs(update_id,peer,payload) VALUES($1,$2,$3)",
-                             claimed, peer, json.dumps(data, ensure_ascii=False))
-        self.wake.set()
+        await self.ingress.accept(data, stamp)
 
     async def dispatch(self, db, job):
         uid = job["update_id"]

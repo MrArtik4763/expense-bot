@@ -1,10 +1,11 @@
+from __future__ import annotations
+
 import os
 import sys
 import miniapp
-import delivery
+import ingress
 import money
 from decimal import Decimal, ROUND_HALF_UP
-from delivery import receipt
 import re
 import io
 import ssl
@@ -27,17 +28,31 @@ from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, BaseMiddleware, Router
-from aiogram.client.default import DefaultBotProperties
-from aiogram.filters import Command, CommandStart
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (Message, ReplyKeyboardMarkup, KeyboardButton,
-                           InlineKeyboardButton, BufferedInputFile, CallbackQuery,
-                           FSInputFile, Update, BotCommand)
-from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.memory import MemoryStorage
+
+
+def load_chat():
+    """Import Telegram models off the HTTP event loop during a PostgreSQL cold start."""
+    global delivery, receipt, Bot, Dispatcher, F, Router, DefaultBotProperties, Command, CommandStart
+    global TelegramBadRequest, Message, InlineKeyboardButton, BufferedInputFile, CallbackQuery, Update
+    global BotCommand, InlineKeyboardBuilder, FSMContext, MemoryStorage, MAIN_KB, SAVINGS_KB
+    global BatchState, PriceState, CatState, CustomCatState, OnboardState, IncomeState, ExpenseState
+    global EditState, BudgetState, RecurState, SavingsState, SearchState, MenuMiddleware
+
+    import delivery
+    from delivery import receipt
+    from aiogram import Bot, Dispatcher, F, Router
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.filters import Command, CommandStart
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.types import (Message, InlineKeyboardButton, BufferedInputFile,
+                               CallbackQuery, Update, BotCommand)
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from chat_ui import (MAIN_KB, SAVINGS_KB, BatchState, PriceState, CatState, CustomCatState,
+                         OnboardState, IncomeState, ExpenseState, EditState, BudgetState,
+                         RecurState, SavingsState, SearchState, MenuMiddleware)
+
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("expense_bot")
@@ -84,21 +99,6 @@ MONTHS_GEN = ["января", "февраля", "марта", "апреля", "�
 RECUR_PERIODS = {"day": "каждый день", "week": "раз в неделю",
                  "month": "раз в месяц", "year": "раз в год"}
 FX_CACHE = {}
-
-MAIN_KB = ReplyKeyboardMarkup(keyboard=[
-    [KeyboardButton(text="💸 Расход"), KeyboardButton(text="💰 Доход")],
-    [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
-    [KeyboardButton(text="📋 Операции"), KeyboardButton(text="⚙️ Меню")],
-], resize_keyboard=True, is_persistent=True, one_time_keyboard=False)
-
-# Старая клавиатура оставлена для совместимости с уже открытыми чатами.
-SAVINGS_KB = ReplyKeyboardMarkup(keyboard=[
-    [KeyboardButton(text="➕ Пополнить"), KeyboardButton(text="➖ Снять")],
-    [KeyboardButton(text="🎯 Цели"), KeyboardButton(text="📈 Диаграммы")],
-    [KeyboardButton(text="📋 История"), KeyboardButton(text="📥 Excel накоплений")],
-    [KeyboardButton(text="⬅️ Главное меню")],
-], resize_keyboard=True)
-
 
 def local_now():
     return datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
@@ -285,76 +285,6 @@ def sparkline(values):
     return "".join(blocks[round((v - lo) / (hi - lo) * 7)] for v in values)
 
 
-class BatchState(StatesGroup):
-    review = State()
-
-
-class PriceState(StatesGroup):
-    choosing = State()
-
-
-class CatState(StatesGroup):
-    choosing = State()
-    custom = State()
-
-
-class CustomCatState(StatesGroup):
-    text = State()
-
-
-class OnboardState(StatesGroup):
-    balance = State()
-
-
-class IncomeState(StatesGroup):
-    text = State()
-
-
-class ExpenseState(StatesGroup):
-    text = State()
-
-
-class EditState(StatesGroup):
-    text = State()
-
-
-class BudgetState(StatesGroup):
-    amount = State()
-
-
-class RecurState(StatesGroup):
-    text = State()
-    period = State()
-
-
-class SavingsState(StatesGroup):
-    mode = State()
-    goal_id = State()
-    amount = State()
-    new_goal = State()
-
-
-class SearchState(StatesGroup):
-    query = State()
-
-
-class MenuMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        if isinstance(event, Message) and event.text:
-            menu = {"💸 Расход", "💰 Доход", "💳 Баланс", "📊 Статистика",
-                    "🏦 Накопления", "🎯 Бюджеты", "🔁 Регулярные", "📥 Excel",
-                    "🔔 Напоминания", "⚙️ Настройки", "⬅️ Главное меню",
-                    "➕ Пополнить", "➖ Снять", "🎯 Цели", "📈 Диаграммы",
-                    "📋 История", "📥 Excel накоплений", "❌ Отмена",
-                    "📋 Операции", "⚙️ Меню"}
-            labels = {v.replace("\ufe0f", ""): v for v in menu}
-            label = labels.get(event.text.strip().replace("\ufe0f", ""))
-            if label:
-                event = event.model_copy(update={"text": label}).as_(event.bot)
-                await data["state"].clear()
-        return await handler(event, data)
-
-
 _pg_pool = None
 _pg_pool_lock = asyncio.Lock()
 _ID_TABLES = {"categories", "rules", "transactions", "budgets", "recurring",
@@ -431,9 +361,9 @@ class Database:
         self._nested = None
 
     async def __aenter__(self):
-        if USE_POSTGRES and delivery.connection.get() is not None:
+        if USE_POSTGRES and ingress.connection.get() is not None:
             self._shared = True
-            self._conn = delivery.connection.get()
+            self._conn = ingress.connection.get()
         elif USE_POSTGRES:
             self._pool = await get_pg_pool()
             self._conn = await self._pool.acquire()
@@ -3237,6 +3167,9 @@ async def health(request):
     headers = {"Cache-Control": "no-store"}
     if re.fullmatch(r"[a-f0-9]{40}", revision):
         headers["X-Revision"] = revision[:12]
+    intake = request.app.get("ingress") if request is not None else None
+    if intake:
+        headers["X-Chat-Ready"] = "1" if intake.ready.is_set() else "0"
     return web.Response(text="OK", headers=headers)
 
 
@@ -3244,13 +3177,17 @@ async def telegram_webhook(request):
     supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not hmac.compare_digest(supplied.encode(), WEBHOOK_SECRET.encode()):
         return web.Response(status=403)
+    if "ingress" in request.app:
+        try:
+            data = await request.json()
+            await request.app["ingress"].accept(data, now())
+        except (json.JSONDecodeError, UnicodeDecodeError, ingress.InvalidEnvelope):
+            return web.Response(status=400)
+        return web.Response(text="OK")
     bot = request.app["bot"]
     dp = request.app["dp"]
     data = await request.json()
     update = Update.model_validate(data, context={"bot": bot})
-    if "inbox" in request.app:
-        await request.app["inbox"].accept(data, update, now())
-        return web.Response(text="OK")
     # Claim before dispatch, including simultaneous retries on different workers.
     async with db_connect() as db:
         cur = await db.execute("""INSERT INTO telegram_updates(update_id, received_at)
@@ -3343,8 +3280,37 @@ async def register_commands(bot):
         log.warning("Command registration failed: %s", type(exc).__name__)
 
 
-async def main():
+async def build_http_app(*, intake=None, bot=None, dp=None):
     global MINI_READY
+    app = web.Application()
+    if intake is not None:
+        app["ingress"] = intake
+        if os.getenv("MINI_APP_ENABLED", "1").lower() not in ("0", "false", "off"):
+            try:
+                await asyncio.wait_for(miniapp.install(app, sys.modules[__name__]), timeout=20)
+                MINI_READY = True
+            except Exception as exc:
+                log.error("Mini App unavailable: %s", type(exc).__name__)
+    else:
+        app["bot"] = bot
+        app["dp"] = dp
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    app.router.add_post("/webhook", telegram_webhook)
+    return app
+
+
+async def start_http(started, **kwargs):
+    app = await build_http_app(**kwargs)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    log.info("Webhook server started on port %s main_ms=%d", PORT, (time.monotonic() - started) * 1000)
+    return runner
+
+
+async def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
     if REQUIRE_POSTGRES and not USE_POSTGRES:
@@ -3352,43 +3318,39 @@ async def main():
     started = time.monotonic()
     await init_db()
     log.info("Startup database_ms=%d", (time.monotonic() - started) * 1000)
-    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    durable = bool(WEBHOOK_URL and USE_POSTGRES)
-    if durable:
+    intake = runner = None
+    tasks = []
+    if WEBHOOK_URL and USE_POSTGRES:
         pool = await get_pg_pool()
-        await pool.execute(delivery.SCHEMA)
-    dp = Dispatcher(storage=delivery.DialogStorage() if durable else MemoryStorage())
-    dp.include_router(build_router())
-    asyncio.create_task(scheduler(bot))
-    asyncio.create_task(backup_loop(bot))
+        await pool.execute(ingress.SCHEMA)
+        intake = ingress.Ingress(pool, int(TOKEN.split(":", 1)[0]))
+        runner = await start_http(started, intake=intake)
+        log.info("PostgreSQL webhook inbox ready")
+    try:
+        if intake:
+            await asyncio.to_thread(load_chat)
+        else:
+            load_chat()
+        bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+        dp = Dispatcher(storage=delivery.DialogStorage() if intake else MemoryStorage())
+        dp.include_router(build_router())
+        tasks = [asyncio.create_task(scheduler(bot)), asyncio.create_task(backup_loop(bot))]
+        if not WEBHOOK_URL:
+            await register_commands(bot)
+            await bot.delete_webhook(drop_pending_updates=False)
+            return await dp.start_polling(bot)
 
-    if WEBHOOK_URL:
         await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=False,
                               secret_token=WEBHOOK_SECRET)
-        app = web.Application()
-        app["bot"] = bot
-        app["dp"] = dp
-        if durable:
-            inbox = delivery.Inbox(pool, bot, dp)
-            log.info("PostgreSQL webhook inbox ready")
-            app["inbox"] = inbox
-            app["workers"] = [asyncio.create_task(inbox.run()) for _ in range(2)]
-        if durable and os.getenv("MINI_APP_ENABLED", "1").lower() not in ("0", "false", "off"):
-            try:
-                await asyncio.wait_for(miniapp.install(app, sys.modules[__name__]), timeout=20)
-                MINI_READY = True
-            except Exception as exc:
-                log.error("Mini App unavailable: %s", type(exc).__name__)
-        app.router.add_get("/", health)
-        app.router.add_get("/health", health)
-        app.router.add_post("/webhook", telegram_webhook)
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "0.0.0.0", PORT)
-        await site.start()
-        log.info("Webhook server started on port %s main_ms=%d", PORT, (time.monotonic() - started) * 1000)
+        if intake:
+            inbox = delivery.Inbox(pool, bot, dp, intake)
+            tasks.extend(asyncio.create_task(inbox.run()) for _ in range(2))
+            intake.ready.set()
+            log.info("Chat workers ready main_ms=%d", (time.monotonic() - started) * 1000)
+        else:
+            runner = await start_http(started, bot=bot, dp=dp)
         await register_commands(bot)
-        if durable and WEBHOOK_URL.startswith("https://"):
+        if intake and WEBHOOK_URL.startswith("https://"):
             try:
                 from aiogram.types import MenuButtonCommands
                 await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -3396,11 +3358,16 @@ async def main():
             except Exception as exc:
                 log.warning("Chat commands unavailable: %s", type(exc).__name__)
         await asyncio.Event().wait()
-    else:
-        await register_commands(bot)
-        await bot.delete_webhook(drop_pending_updates=False)
-        await dp.start_polling(bot)
+    finally:
+        if runner:
+            await runner.cleanup()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+else:
+    load_chat()
