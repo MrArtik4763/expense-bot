@@ -57,6 +57,53 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         for file in ("","app.js","styles.css"):
             self.assertEqual((await self.client.get("/app/"+file)).status,200)
 
+    async def test_currency_conversion_is_a_view_and_uses_per_operation_rounding(self):
+        cid = next(c["id"] for c in (await self.call("overview"))["categories"]
+                   if c["type"] == "expense")
+        await self.call("limit", category_id=cid, cents=20000, currency="BYN")
+        # A deterministic test quote: 1 USD = 3 BYN. Two 0.02 BYN expenses each
+        # round to 0.01 USD before summing, as in the Telegram reports.
+        with patch.object(bot, "local_now", return_value=bot.datetime(2026, 12, 18)):
+            for cents in (15000, 2, 2):
+                await self.call("add", category_id=cid, cents=cents, description="Покупка", currency="BYN")
+            await bot.save_transaction(101, 90, "BYN", None, "Пополнение", "income")
+            await self.call("goal", name="Отпуск", currency="BYN")
+            native = await self.call("overview", currency="BYN")
+            gid = native["goals"][0]["id"]
+            await self.call("save", id=gid, mode="add", cents=6000)
+            usd = await self.call("overview", currency="USD")
+            self.assertEqual(usd["amounts"]["expense"], 0)
+            self.assertNotIn("converted", usd)
+            with patch.object(bot, "get_rates", return_value={"BYN": 3}) as rates:
+                result = await self.call("overview", currency="USD", mode="converted")
+            rates.assert_awaited_once_with("USD")
+        fx = result["converted"]
+        self.assertEqual(fx["amounts"]["expense"], 5002)
+        self.assertEqual(fx["amounts"]["income"], 3000)
+        self.assertEqual(fx["balance"], -2001)
+        self.assertEqual(fx["goals"][str(gid)], 2000)
+        self.assertEqual(fx["groups"][str(cid)], 5002)
+        self.assertEqual((fx["top"][0]["cents"], fx["top"][0]["currency"],
+                          fx["top"][0]["equivalent"]), (15000, "BYN", 5000))
+        self.assertTrue(fx["rates"])
+        self.assertEqual(result["goals"][0]["cents"], 6000)
+        self.assertEqual(result["base"], "BYN")
+        byn = await self.call("overview", currency="BYN", month="2026-12")
+        self.assertEqual(byn["amounts"]["expense"], 15004)
+        self.assertEqual(byn["budgets"][0]["cents"], 20000)
+
+    async def test_currency_conversion_marks_totals_without_a_rate_missing(self):
+        cid = next(c["id"] for c in (await self.call("overview"))["categories"]
+                   if c["type"] == "expense")
+        await self.call("add", category_id=cid, cents=100, description="Батон", currency="BYN")
+        await self.call("add", category_id=cid, cents=200, description="Билет", currency="USD")
+        with patch.object(bot, "get_rates", side_effect=TimeoutError()):
+            result = await self.call("overview", currency="USD", mode="converted")
+        self.assertEqual(result["amounts"]["expense"], 200)
+        self.assertIsNone(result["converted"]["amounts"]["expense"])
+        self.assertIsNone(result["converted"]["balance"])
+        self.assertEqual(result["converted"]["missing"], ["BYN"])
+
     async def test_transactions(self):
         overview=await self.call("overview")
         cid=next(c["id"] for c in overview["categories"] if c["name"]=="Продукты")

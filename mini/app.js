@@ -25,7 +25,16 @@ let d,page=0,hidden=false,filters={},hist,epoch=0,busy=false,timer;
 const cat=id=>esc(d.categories.find(c=>c.id==id)?.name||'Без категории');
 const cats=t=>d.categories.filter(c=>!t||t===c.type).map(c=>[c.id,c.name]);
 const currencies=()=>d.currencies.map(c=>[c,c]);
-const money=(n,c=d.currency)=>(n/100).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' '+c;
+const money=(n,c=d.currency)=>n==null?'—':(n/100).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' '+c;
+const totals=()=>d.converted||d;
+const entryCurrency=()=>d.converted?d.base:d.currency;
+function exchangeNote(){
+ const fx=d.converted;
+ if(!fx)return '';
+ const unavailable=fx.missing.length?' · Нет курса: '+fx.missing.join(', ')+'; неполные итоги не показаны.':'';
+ return '<p class="note">'+esc('Оценка по текущему курсу. Исходные суммы не меняются.'+unavailable)+'</p>'+
+   (fx.rates.length?'<p class="note">'+esc('ExchangeRate-API · '+fx.rates.join(' · '))+'</p>':'');
+}
 function toast(t){
  const el=$('#toast');el.textContent=t;el.hidden=false;clearTimeout(timer);timer=setTimeout(()=>el.hidden=true,3500);
 }
@@ -38,39 +47,49 @@ function rows(items){
  return items.length?`<div class="list">${items.map(x=>`<button class="row" data-a="tx:${x.id}">
  <span class="avatar" style="--tone:${colors[(x.category_id||0)%6]}">${icon(x.type==='income'?7:6)}</span>
  <span class="name"><b>${esc(x.description)}</b><small>${x.created_at.slice(5,10).split('-').reverse().join('.')} · ${cat(x.category_id)}</small></span>
- <span class="sum ${x.type}">${x.type==='income'?'+':'−'}${money(x.cents,x.currency)}</span></button>`).join('')}</div>`:empty('Операций за этот период нет');
+ <span class="sum ${x.type}">${x.type==='income'?'+':'−'}${money(x.cents,x.currency)}${x.equivalent!=null&&x.currency!==d.currency?`<small>≈ ${money(x.equivalent)}</small>`:''}</span></button>`).join('')}</div>`:empty('Операций за этот период нет');
 }
 function donut(){
- const entries=Object.entries(d.groups).sort((a,b)=>b[1]-a[1]);
+ const shown=totals();
+ if(shown.amounts.expense==null)return empty('График недоступен без курса');
+ const entries=Object.entries(shown.groups).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]);
  if(!entries.length)return empty('Здесь появятся расходы по категориям');
  if(entries.length>6)entries.push(['other',entries.splice(5).reduce((s,e)=>s+e[1],0)]);
  let end=0;
+ const legend=(id,n,i)=>{
+  const label=`<i class="dot" style="background:${colors[i]}"></i><span class="ellipsis">${id==='other'?'Остальные':cat(id)}</span><b>${money(n,'')}</b>`;
+  return Number(id)?btn('group:'+id,label,''):`<span class="legend-item">${label}</span>`;
+ };
  const parts=entries.map(([id,n],i)=>{
-  const start=end;end+=100*n/d.amounts.expense;
+  const start=end;end+=100*n/shown.amounts.expense;
   return `${colors[i]} ${start}% ${end}%`;
  });
- return `<div class="box donut"><div class="ring" style="background:conic-gradient(${parts.join(',')})"><div><strong>${Math.round(entries[0][1]*100/d.amounts.expense)}%</strong><small>топ расходов</small></div></div><div class="legend">${entries.map(([id,n],i)=>btn('group:'+id,`<i class="dot" style="background:${colors[i]}"></i><span class="ellipsis">${id==='other'?'Остальные':cat(id)}</span><b>${money(n,'')}</b>`,'')).join('')}</div></div>`;
+ return `<div class="box donut"><div class="ring" style="background:conic-gradient(${parts.join(',')})"><div><strong>${Math.round(entries[0][1]*100/shown.amounts.expense)}%</strong><small>топ расходов</small></div></div><div class="legend">${entries.map(([id,n],i)=>legend(id,n,i)).join('')}</div></div>`;
 }
 const addButtons=()=>`<div class="actions">${btn('expense',icon(6)+'Расход','primary')}${btn('income',icon(7)+'Доход','secondary')}</div>`;
 function hero(){
  return `<section class="hero"><svg class="weave" viewBox="0 0 220 170" fill="none" stroke="#90d5a5">${Array.from({length:21},(_,i)=>`<path d="M0 ${i*5-15}C120 ${i*2-60} 80 ${i*7+145} 245 ${i*4+52}"/>`).join('')}</svg>
  <div class="inline hint">Баланс сейчас ${btn('eye',icon(10)+'<span class="sr">Скрыть или показать баланс</span>','eye')}</div>
- <div class="amount">${hidden?'••••':money(d.balances[d.currency]||0,'')}<span>${d.currency}</span></div>${addButtons()}</section>`;
+ <div class="amount">${hidden?'••••':money(d.converted?d.converted.balance:(d.balances[d.currency]||0),'')}<span>${d.currency}</span></div>${addButtons()}</section>`;
 }
 function month(){
  const label=new Date(d.month+'-01T12:00').toLocaleString('ru',{month:'long',year:'numeric'});
  return `<div class="month">${btn('prev',icon(8)+'<span class="sr">Назад</span>','')}${btn('month',page===1&&filters.all?'Всё время':label,'')}<button data-a="next" aria-label="Вперёд" ${d.month>=d.today.slice(0,7)?'disabled':''}>${icon(9)}</button></div>`;
 }
 function analytics(){
- const a=d.amounts;
- const values=Array.from({length:new Date(...d.month.split('-').map(Number),0).getDate()},(_,i)=>d.daily[d.month+'-'+String(i+1).padStart(2,'0')]?.expense||0);
+ const {amounts:a,daily}=totals();
+ if(a.expense==null)return title('Расходы по дням')+empty('График недоступен без курса');
+ const values=Array.from({length:new Date(...d.month.split('-').map(Number),0).getDate()},(_,i)=>daily[d.month+'-'+String(i+1).padStart(2,'0')]?.expense||0);
  return title('Расходы по дням')+`<div class="box"><b id="day">За месяц · ${money(a.expense)}</b><p class="note">Нажмите на столбец, чтобы открыть расходы за день.</p><div class="chart">${values.map((v,i)=>`<button data-a="day:${i+1}" aria-label="${i+1} число, ${money(v)}" ${v?'':'disabled'} style="height:${v*100/Math.max(1,...values)}%"></button>`).join('')}</div><small class="between"><span>1</span>15<span>${values.length}</span></small>
  <p class="note">Расходы за весь прошлый месяц · ${money(a.previous_expense)}<br>Доходы · ${money(a.previous_income)}</p></div>`;
 }
 function summary(){
- return month()+`<div class="grid">${['expense','income'].map((k,i)=>`<div class="stat ${k}"><div class="inline">${icon(6+i)}${i?'Доходы':'Расходы'}</div><b>${money(d.amounts[k])}</b></div>`).join('')}</div>`+
- `<div class="between net"><span>Итог месяца</span><strong class="${d.amounts.income<d.amounts.expense?'warning':'positive'}">${money(d.amounts.income-d.amounts.expense)}</strong></div>`+
- (page?analytics():'')+`<div class="split"><div>${title('Категории',page?'':btn('tab:3','Аналитика'))+donut()}</div><div>${page?title('Крупные расходы')+rows(d.top):title('Последние',btn('group:0','Все операции'))+rows(d.recent.items)}</div></div>`;
+ const shown=totals(),a=shown.amounts;
+ const net=a.income==null||a.expense==null?null:a.income-a.expense;
+ const top=a.expense==null?empty('Рейтинг недоступен без курса'):rows(shown.top);
+ return exchangeNote()+month()+`<div class="grid">${['expense','income'].map((k,i)=>`<div class="stat ${k}"><div class="inline">${icon(6+i)}${i?'Доходы':'Расходы'}</div><b>${money(a[k])}</b></div>`).join('')}</div>`+
+ `<div class="between net"><span>Итог месяца</span><strong class="${net<0?'warning':'positive'}">${money(net)}</strong></div>`+
+ (page?analytics():'')+`<div class="split"><div>${title('Категории',page?'':btn('tab:3','Аналитика'))+donut()}</div><div>${page?title('Крупные расходы')+top:title('Последние',btn('group:0','Все операции'))+rows(d.converted?d.converted.recent:d.recent.items)}</div></div>`;
 }
 
 function plans(){
@@ -80,8 +99,8 @@ function plans(){
  const v=d.groups[b.category_id]||0;
  return `<button class="box" data-a="budget:${b.id}"><div class="between"><b>${cat(b.category_id)}</b><small>${money(v,'')} из ${money(b.cents)}</small></div><div class="bar ${v>b.cents?'over':''}"><i style="width:${Math.min(100,v*100/b.cents)}%"></i></div></button>`;
  }).join('')||empty('Добавьте лимит на месяц'))+'</div>'+
- title('Накопления',btn('goal','＋ Цель'))+'<div class="list">'+
- (d.goals.map(g=>btn('save:'+g.id,`<b class="name">${esc(g.name)}</b><span class="sum">${money(g.cents,g.currency)}</span>${icon(9)}`,'row')).join('')||empty('Создайте первую цель'))+'</div>'+
+ title('Накопления',btn('goal','＋ Цель'))+exchangeNote()+'<div class="list">'+
+ (d.goals.map(g=>btn('save:'+g.id,`<b class="name">${esc(g.name)}</b><span class="sum">${money(g.cents,g.currency)}${d.converted&&g.currency!==d.currency?`<small>≈ ${money(d.converted.goals[g.id])}</small>`:''}</span>${icon(9)}`,'row')).join('')||empty('Создайте первую цель'))+'</div>'+
  title('Регулярные операции')+'<p class="note">Подтверждайте списания в чате с ботом.</p><div class="list">'+
  (d.recurring.map(r=>`<div class="row"><span class="name"><b>${esc(r.description)}</b><small>${r.active?esc(r.next_date):'Пауза'} · Ожидают ${r.pending}</small></span>${money(r.cents,r.currency)}</div>`).join('')||empty('Нет расписаний'))+'</div>';
 }
@@ -93,7 +112,7 @@ function historyView(){
  return addButtons()+month()+`<form id="filters" class="filters"><input name="search" value="${esc(filters.search)}" placeholder="Поиск по описанию" maxlength="100">
  <select aria-label="Тип" name="type">${opts([['','Все типы'],['expense','Расход'],['income','Доход']],filters.type)}</select>
  <select aria-label="Категория" name="category_id">${opts([['','Все категории'],...cats()],filters.category_id)}</select>
- <button class="secondary">Найти</button></form><div id="selected"></div><div id="results"></div>`;
+ <button class="secondary">Найти</button></form><div id="selected"></div><div id="results"></div>`+(d.converted?'<p class="note">В истории суммы показаны в исходных валютах.</p>':'');
 }
 async function search(more=false){
  const serial=++epoch;
@@ -101,7 +120,7 @@ async function search(more=false){
  if(!more)$('#results').innerHTML=empty('Загружаем операции…');
  const last=more&&hist.items.at(-1);
  let result;
- try{result=await api({action:'history',month:filters.all?undefined:d.month,currency:d.currency,...filters,after:last?[last.created_at,last.id]:undefined})}
+ try{result=await api({action:'history',month:filters.all?undefined:d.month,currency:d.converted?undefined:d.currency,...filters,after:last?[last.created_at,last.id]:undefined})}
  catch(err){
   if(serial===epoch)$('#results').innerHTML=empty(esc(err.message))+btn('retry','Повторить поиск','secondary full');
   return;
@@ -136,9 +155,9 @@ function render(){
  [()=>hero()+summary(),historyView,plans,summary,settings][page]();
  if(page===1)search().catch(e=>toast(e.message));
 }
-async function refresh(month=d?.month,currency=d?.currency){
+async function refresh(month=d?.month,currency=d?.currency,mode=d?.converted?'converted':'native'){
  const serial=++epoch;
- const result=await api({action:'overview',month,currency});
+ const result=await api({action:'overview',month,currency,mode});
  if(serial!==epoch)return;
  d=result;render();
 }
@@ -188,7 +207,7 @@ async function click(a,id){
   returnPage=a==='tab'?0:page;
   ++epoch;filters={};
   if(a==='day')filters={type:'expense',day:d.month+'-'+id.padStart(2,'0')};
-  if(a==='group'&&Number(id))filters={category_id:Number(id)};
+  if(a==='group'&&Number(id))filters={category_id:Number(id),type:'expense'};
   page=a==='tab'?Number(id):1;
   render();window.scrollTo(0,0);return;
  }
@@ -200,21 +219,22 @@ async function click(a,id){
   delete filters.day;filters.all=false;return refresh(date.toISOString().slice(0,7));
  }
  if(a==='month')return modal('Период',`<input type="month" name="month" required min="2000-01" max="${d.today.slice(0,7)}" value="${d.month}">${page===1?select('scope','Показать',[['month','За месяц'],['all','За всё время']],'month'):''}`,v=>{delete filters.day;filters.all=v.scope==='all';return refresh(v.month)},null,'Применить');
- if(a==='currency')return modal('Валюта просмотра',(hidden?'':'<div class="list">'+Object.entries(d.balances).map(([k,v])=>`<div class="row between"><b>${esc(k)}</b><span>${esc(money(v,''))}</span></div>`).join('')+'</div>')+select('currency','Без пересчёта по курсу',currencies(),d.currency),v=>refresh(d.month,v.currency),null,'Показать');
+ if(a==='currency')return modal('Валюта просмотра',(hidden?'':'<div class="list">'+Object.entries(d.balances).map(([k,v])=>`<div class="row between"><b>${esc(k)}</b><span>${esc(money(v,''))}</span></div>`).join('')+'</div>')+select('currency','Валюта итогов',currencies(),d.currency)+select('mode','Что показывать',[['converted','Все валюты по курсу'],['native','Только операции в выбранной валюте']],'converted'),v=>refresh(d.month,v.currency,v.mode),null,'Показать');
  if(['expense','income','tx','repeat'].includes(a)){
-  const x=['tx','repeat'].includes(a)?find(page===1?hist.items:page===3?d.top:d.recent.items):null;
+  const x=['tx','repeat'].includes(a)?find(page===1?hist.items:page===3?totals().top:(d.converted?d.converted.recent:d.recent.items)):null;
   const type=x?.type||a;
   const editing=a==='tx';
+  const currency=x?.currency||entryCurrency();
   const heading=type==='income'?'Доход':'Расход';
   const extra=editing?btn('repeat:'+x.id,'Повторить сегодня','secondary full'):'';
-  return modal((a==='repeat'?'Новая операция · ':'')+heading,extra+price(x?.cents)+input('description','Описание',x?.description,100)+select('category_id','Категория',cats(type),x?.category_id),
-   {action:editing?'edit':'add',id:editing?x.id:undefined,version:editing?x.version:undefined,type,currency:d.currency},editing&&'delete',editing?'Сохранить':'Добавить');
+  return modal((a==='repeat'?'Новая операция · ':'')+heading,extra+price(x?.cents,currency)+input('description','Описание',x?.description,100)+select('category_id','Категория',cats(type),x?.category_id),
+   {action:editing?'edit':'add',id:editing?x.id:undefined,version:editing?x.version:undefined,type,currency},editing&&'delete',editing?'Сохранить':'Добавить');
  }
  if(a==='budget'){
   const b=find(d.budgets);
   return modal('Лимит на месяц',price(b?.cents)+(b?cat(b.category_id):select('category_id','Категория',cats('expense'))),{action:'limit',currency:d.currency,id:b?.id,category_id:b?.category_id},b&&'unlimit');
  }
- if(a==='goal')return modal('Новая цель',input('name','Название')+select('currency','Валюта',currencies(),d.currency),{action:'goal'});
+ if(a==='goal')return modal('Новая цель',input('name','Название')+select('currency','Валюта',currencies(),entryCurrency()),{action:'goal'});
  if(a==='save'){
   const g=find(d.goals);
   return modal(esc(g.name),select('mode','Действие',[['add','Пополнить'],['take','Снять']])+price(null,g.currency),{action:'save',id:g.id});

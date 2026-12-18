@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from aiohttp import web
@@ -102,6 +103,72 @@ async def overview(db, core, uid, body, profile):
         budgets=[dict(r) for r in budgets], goals=[dict(r,cents=int(r["cents"])) for r in goals],
         recurring=[dict(r) for r in schedules], top=[dict(r) for r in top],
         recent=await history(db,uid,dict(currency=currency,month=month),5))
+
+
+async def conversion_inputs(db, uid, month):
+    prev, start, end = period(month)
+    # Group equal amounts first, then round each amount before multiplying its
+    # count, just as the Telegram reports round each individual operation.
+    rows = await db.fetch("""SELECT left(created_at,10) AS day,type,category_id,
+        currency,amount_minor,count(*) AS copies FROM transactions
+        WHERE user_id=$1 AND created_at>=$2 AND created_at<$3
+        GROUP BY 1,2,3,4,5""", uid, prev, end)
+    top = await db.fetch("""SELECT id,description,cents,category_id,type,currency,created_at,version
+        FROM (SELECT id,description,amount_minor AS cents,category_id,type,currency,created_at,
+            xmin::text AS version, row_number() OVER (
+                PARTITION BY currency ORDER BY amount_minor DESC,id DESC) AS position
+            FROM transactions WHERE user_id=$1 AND type='expense' AND created_at>=$2 AND created_at<$3
+        ) ranked WHERE position<=5""", uid, start, end)
+    recent = await history(db, uid, dict(month=month), 5)
+    return start, rows, top, recent
+
+
+async def project_currency(core, snapshot, inputs):
+    start, rows, top, recent = inputs
+    currency = snapshot["currency"]
+    fx = core.FxReport()
+    missing = set()
+
+    async def convert(cents, source):
+        if not cents:
+            return 0
+        try:
+            return await fx.cents(Decimal(cents) / 100, source, currency)
+        except core.RateMissing:
+            missing.add(source)
+            return None
+
+    def add(a, b):
+        return None if a is None or b is None else a+b
+
+    amounts = dict.fromkeys(snapshot["amounts"], 0)
+    daily, groups = {}, {}
+    for row in rows:
+        day, kind, cid, source, cents, copies = row
+        each = await convert(cents, source)
+        value = None if each is None else each*copies
+        key = ("previous_" if day < start else "") + kind
+        amounts[key] = add(amounts[key], value)
+        if day >= start:
+            bucket = daily.setdefault(day, {"expense":0, "income":0})
+            bucket[kind] = add(bucket[kind], value)
+            if kind == "expense":
+                groups[cid or 0] = add(groups.get(cid or 0, 0), value)
+
+    balance = 0
+    for source, cents in snapshot["balances"].items():
+        balance = add(balance, await convert(cents, source))
+    goals = {g["id"]: await convert(g["cents"], g["currency"]) for g in snapshot["goals"]}
+
+    async def show(row):
+        return dict(row, equivalent=await convert(row["cents"], row["currency"]))
+
+    ranked = [await show(row) for row in top]
+    ranked = [] if amounts["expense"] is None else sorted(
+        ranked, key=lambda row: (row["equivalent"], row["id"]), reverse=True)[:5]
+    return dict(balance=balance, amounts=amounts, daily=daily, groups=groups,
+                goals=goals, top=ranked, recent=[await show(row) for row in recent["items"]],
+                missing=sorted(missing), rates=list(fx.used.values()))
 
 
 async def history(db, uid, body, size=30):
@@ -229,26 +296,34 @@ async def handle(request, core):
                 await core.ensure_user(uid)
                 profile = await db.fetchrow("SELECT * FROM users WHERE user_id=$1",uid)
             if body["action"]=="overview":
+                mode = body.get("mode", "native")
+                require(mode in ("native", "converted"))
                 for kind in ("expense","income"):
                     await core.get_categories(uid,kind)
-                return await overview(db,core,uid,body,profile)
-            if body["action"]=="history":
+                snapshot = await overview(db,core,uid,body,profile)
+                inputs = await conversion_inputs(db,uid,snapshot["month"]) if mode=="converted" else None
+            elif body["action"]=="history":
                 return await history(db,uid,body)
-            if body["action"]=="export":
+            elif body["action"]=="export":
                 return await core.build_excel(uid)
-            key=body.get("request_id")
-            require(isinstance(key,str) and re.fullmatch("[a-f0-9-]{32,36}",key))
-            fingerprint=hashlib.sha256(json.dumps(body,sort_keys=True).encode()).hexdigest()
-            saved=await db.fetchval("""INSERT INTO mini_requests(user_id,request_id,fingerprint)
-                VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING request_id""",uid,key,fingerprint)
-            if saved:
-                await mutate(db,core,uid,body,profile)
             else:
-                old=await db.fetchval("SELECT fingerprint FROM mini_requests WHERE user_id=$1 AND request_id=$2",uid,key)
-                require(old==fingerprint,"Запрос уже обработан. Обнови данные.",409)
-            return {"ok":True}
+                key=body.get("request_id")
+                require(isinstance(key,str) and re.fullmatch("[a-f0-9-]{32,36}",key))
+                fingerprint=hashlib.sha256(json.dumps(body,sort_keys=True).encode()).hexdigest()
+                saved=await db.fetchval("""INSERT INTO mini_requests(user_id,request_id,fingerprint)
+                    VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING request_id""",uid,key,fingerprint)
+                if saved:
+                    await mutate(db,core,uid,body,profile)
+                else:
+                    old=await db.fetchval("SELECT fingerprint FROM mini_requests WHERE user_id=$1 AND request_id=$2",uid,key)
+                    require(old==fingerprint,"Запрос уже обработан. Обнови данные.",409)
+                return {"ok":True}
         finally:
             delivery.connection.reset(token)
+    # External rate lookups must not hold a DB transaction or the user's lock.
+    if inputs is not None:
+        snapshot["converted"] = await project_currency(core,snapshot,inputs)
+    return snapshot
 
 
 async def install(app,core):

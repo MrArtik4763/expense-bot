@@ -77,7 +77,7 @@ small,.hint{color:var(--hint);font-size:13px;font-weight:400}
 .ring div{position:relative;text-align:center;display:grid}
 .ring small{font-size:11px}
 .legend{flex:1;min-width:0;display:grid;gap:11px}
-.legend button,.legend .entry{display:flex;align-items:center;gap:7px;text-align:left;font-size:13px;min-width:0;justify-content:space-between}
+:is(.legend button,.legend-item),.legend .entry{display:flex;align-items:center;gap:7px;text-align:left;font-size:13px;min-width:0;justify-content:space-between}
 .dot{width:9px;height:9px;border-radius:50%;flex:none}
 .legend .ellipsis{flex:1}
 .legend b{font-size:12px;font-weight:600;white-space:nowrap}
@@ -126,7 +126,7 @@ form button.primary,dialog button.danger,.full{width:100%}
 .chart button:disabled{background:var(--line);opacity:1}
 #toast{position:fixed;bottom:calc(78px + var(--bottom));left:50%;transform:translateX(-50%);background:var(--ink);color:var(--surface);border-radius:16px;padding:12px 16px;max-width:90%;width:max-content;font-size:14px;z-index:8}
 @media(min-width:640px){main{padding:22px 24px 125px}.hero{padding:26px}.hero .actions{max-width:365px}.split{display:grid;grid-template-columns:1fr 1.2fr;gap:15px}.split>div{min-width:0}.split .donut{flex-direction:column}.split .ring{width:132px}.split .legend{width:100%}dialog{border-radius:25px;margin:auto;padding:26px}nav:not(:empty){border-radius:22px 22px 0 0;border:1px solid var(--line)}}
-@media(max-width:365px){main{padding-inline:10px}.hero{padding:17px}.brand{font-size:17px}.navbtn{font-size:10px}.stat{padding:10px}.box{padding:13px}.row{padding-inline:11px}.row .sum{font-size:13px}.donut{gap:11px}.legend button{font-size:12px}.ring strong{font-size:17px}}
+@media(max-width:365px){main{padding-inline:10px}.hero{padding:17px}.brand{font-size:17px}.navbtn{font-size:10px}.stat{padding:10px}.box{padding:13px}.row{padding-inline:11px}.row .sum{font-size:13px}.donut{gap:11px}:is(.legend button,.legend-item){font-size:12px}.ring strong{font-size:17px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 .sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .amount,.stat b,.box,.name{overflow-wrap:anywhere}
@@ -135,7 +135,7 @@ form button.primary,dialog button.danger,.full{width:100%}
 .selection{margin-bottom:10px}
 .selection button{flex:none}
 .net strong{text-align:right}
-.round,.month button,.chip,.title .link,.legend button{min-height:44px}
+.round,.month button,.chip,.title .link,:is(.legend button,.legend-item){min-height:44px}
 .round,.month button{width:44px}
 .month button:nth-child(2){font-weight:650;font-size:16px;text-transform:capitalize}
 .chart button:not(:disabled){position:relative}
@@ -144,3 +144,5 @@ body:has(dialog[open]){overflow:hidden}
 dialog{max-height:min(92dvh,calc(var(--tg-viewport-height,100dvh) - var(--top)))}
 .navbtn{min-width:0}
 @media(max-width:365px){.navbtn{font-size:9.5px}.tools{gap:4px}.brand{gap:5px}}
+
+.sum small{display:block;color:var(--hint);font-weight:500;white-space:nowrap}
