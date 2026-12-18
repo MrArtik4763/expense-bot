@@ -83,6 +83,18 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         await bot.save_transaction(101,4,"BYN",cid,"Кофе")
         self.assertEqual((await self.call("history"))["items"][0]["cents"],400)
 
+    async def test_uncategorized_expenses(self):
+        snap = await self.call("overview")
+        cid = next(c["id"] for c in snap["categories"] if c["type"] == "expense")
+        await bot.save_transaction(101, 4, "BYN", cid, "Кофе")
+        await bot.save_transaction(101, 5, "BYN", cid, "Вода")
+        await self.pool.execute("UPDATE transactions SET category_id=NULL WHERE description='Вода'")
+        args = dict(category_id="none", type="expense", month=snap["month"], currency="BYN")
+        items = (await self.call("history", **args))["items"]
+        self.assertEqual([x["description"] for x in items], ["Вода"])
+        self.assertFalse((await self.call("history", uid=202, **args))["items"])
+        self.assertFalse((await self.call("history", **dict(args, currency="USD")))["items"])
+
     async def test_planning(self):
         await self.call("overview")
         await self.call("newCategory",name="Покупки")

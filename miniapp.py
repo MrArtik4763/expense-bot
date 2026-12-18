@@ -121,9 +121,13 @@ async def history(db, uid, body, size=30):
         require(date.fromisoformat(day).isoformat() == day and day[:7] == body.get("month"))
         add("created_at>=?", day)
         add("created_at<?", str(date.fromisoformat(day) + timedelta(days=1)))
-    for column in ("type","currency","category_id"):
+    for column in ("type","currency"):
         if body.get(column):
-            add(f"{column}=?", number(body[column]) if column=="category_id" else label(body[column],12))
+            add(f"{column}=?", label(body[column],12))
+    if body.get("category_id") == "none":
+        where.append("COALESCE(category_id,0)=0")
+    elif body.get("category_id"):
+        add("category_id=?", number(body["category_id"]))
     if body.get("search"):
         add("strpos(lower(COALESCE(description,'')),lower(?))>0",label(body["search"]))
     if body.get("after"):

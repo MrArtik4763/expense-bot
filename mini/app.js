@@ -16,7 +16,8 @@ const paths=[
 const icon=i=>`<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[i]}"/></svg>`;
 const logo=`<span class="logo">${icon(11)}</span>`;
 const tabs=['Главная','Операции','Планы','Аналитика','Настройки'];
-const colors=['#29aa86','#7284ea','#eab252','#df8078','#7cb6d8','#a77bcc'];
+const colors=['#ff721a','#ffbb48','#d45142','#94548a','#5f83b6','#b9a498'];
+const categoryColor=i=>colors[i]||`hsl(${(i*137.5)%360} 65% 58%)`;
 const btn=(a,t,c='link')=>`<button type="button" class="${c}" data-a="${a}">${t}</button>`;
 const title=(t,b='')=>`<div class="title"><h2>${t}</h2>${b}</div>`;
 const empty=t=>`<div class="empty">${t}</div>`;
@@ -31,7 +32,7 @@ function toast(t){
 }
 async function api(body){
  const r=await fetch('/api/mini',{method:'POST',headers:{Authorization:'tma '+tg.initData,'Content-Type':'application/json'},body:JSON.stringify(body)});
- if(!r.ok)throw Error((await r.json()).error||'Обновите приложение');
+ if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||'Сервис временно недоступен. Повторите попытку.');
  return body.action==='export'?r.blob():r.json();
 }
 function rows(items){
@@ -40,21 +41,30 @@ function rows(items){
  <span class="name"><b>${esc(x.description)}</b><small>${x.created_at.slice(5,10).split('-').reverse().join('.')} · ${cat(x.category_id)}</small></span>
  <span class="sum ${x.type}">${x.type==='income'?'+':'−'}${money(x.cents,x.currency)}</span></button>`).join('')}</div>`:empty('Операций за этот период нет');
 }
+let expanded=false;
 function donut(){
  const entries=Object.entries(d.groups).sort((a,b)=>b[1]-a[1]);
  if(!entries.length)return empty('Здесь появятся расходы по категориям');
- if(entries.length>6)entries.push(['other',entries.splice(5).reduce((s,e)=>s+e[1],0)]);
+ if(!expanded&&entries.length>6)entries.push(['other',entries.splice(5).reduce((s,e)=>s+e[1],0)]);
  let end=0;
  const parts=entries.map(([id,n],i)=>{
   const start=end;end+=100*n/d.amounts.expense;
-  return `${colors[i]} ${start}% ${end}%`;
+  return `${categoryColor(i)} ${start}% ${end}%`;
  });
- return `<div class="box donut"><div class="ring" style="background:conic-gradient(${parts.join(',')})"><div><strong>${Math.round(entries[0][1]*100/d.amounts.expense)}%</strong><small>топ расходов</small></div></div><div class="legend">${entries.map(([id,n],i)=>btn('group:'+id,`<i class="dot" style="background:${colors[i]}"></i><span class="ellipsis">${id==='other'?'Остальные':cat(id)}</span><b>${money(n,'')}</b>`,'')).join('')}</div></div>`;
+ return `<div class="box donut"><div class="ring" style="background:conic-gradient(${parts.join(',')})"><div><strong>${Math.round(entries[0][1]*100/d.amounts.expense)}%</strong><small class="ellipsis">${cat(entries[0][0])}</small></div></div><div class="legend">${entries.map(([id,n],i)=>btn(id==='other'?'expand':'group:'+id,`<i class="dot" style="background:${categoryColor(i)}"></i><span class="ellipsis">${id==='other'?'Остальные':cat(id)}</span><b>${money(n,'')}</b>`,'')).join('')}${expanded?btn('expand','Свернуть'):''}</div></div>`;
 }
 const addButtons=()=>`<div class="actions">${btn('expense',icon(6)+'Расход','primary')}${btn('income',icon(7)+'Доход','secondary')}</div>`;
 function hero(){
- return `<section class="hero"><svg class="weave" viewBox="0 0 220 170" fill="none" stroke="#90d5a5">${Array.from({length:21},(_,i)=>`<path d="M0 ${i*5-15}C120 ${i*2-60} 80 ${i*7+145} 245 ${i*4+52}"/>`).join('')}</svg>
- <div class="inline hint">Баланс сейчас ${btn('eye',icon(10)+'<span class="sr">Скрыть или показать баланс</span>','eye')}</div>
+ return `<section class="hero"><svg class="sunset" viewBox="0 0 360 190" preserveAspectRatio="none" aria-hidden="true">
+ <circle cx="293" cy="64" r="44" fill="#ffda82" opacity=".38"/>
+ <circle cx="293" cy="64" r="34" fill="#ffedac"/>
+ <path fill="#ff952e" d="M75 143Q159 92 218 95T360 38V190H75Z"/>
+ <path fill="#ee6415" d="M0 133Q70 104 148 121T279 88T360 63V190H0Z"/>
+ <path fill="#c64510" d="M0 160Q80 108 171 141T309 113Q331 93 360 91V190H0Z"/>
+ <path fill="#923312" d="M0 162Q62 135 166 165T360 116V190H0Z"/>
+ <path stroke="#80320d" stroke-width="1.6" stroke-linecap="round" fill="none" d="M227 37q6 -1 9 4q2 -6 9 -7M253 23q4 0 6 3q2 -5 7 -5M244 50q4 0 6 3q2 -5 7 -5"/>
+ </svg>
+ <div class="inline hint">Общий баланс ${btn('eye',(hidden?icon(10).replace('</svg>','<path d="M3 3L21 21"/></svg>'):icon(10))+'<span class="sr">Скрыть или показать баланс</span>','eye')}</div>
  <div class="amount">${hidden?'••••':money(d.balances[d.currency]||0,'')}<span>${d.currency}</span></div>${addButtons()}</section>`;
 }
 function month(){
@@ -68,9 +78,9 @@ function analytics(){
  <p class="note">Расходы за весь прошлый месяц · ${money(a.previous_expense)}<br>Доходы · ${money(a.previous_income)}</p></div>`;
 }
 function summary(){
- return month()+`<div class="grid">${['expense','income'].map((k,i)=>`<div class="stat ${k}"><div class="inline">${icon(6+i)}${i?'Доходы':'Расходы'}</div><b>${money(d.amounts[k])}</b></div>`).join('')}</div>`+
+ return month()+`<div class="grid">${['expense','income'].map((k,i)=>`<button data-a="flow:${k}" class="stat ${k}"><div class="inline">${icon(6+i)}${i?'Доходы':'Расходы'}</div><b>${money(d.amounts[k])}</b></button>`).join('')}</div>`+
  `<div class="between net"><span>Итог месяца</span><strong class="${d.amounts.income<d.amounts.expense?'warning':'positive'}">${money(d.amounts.income-d.amounts.expense)}</strong></div>`+
- (page?analytics():'')+`<div class="split"><div>${title('Категории',page?'':btn('tab:3','Аналитика'))+donut()}</div><div>${page?title('Крупные расходы')+rows(d.top):title('Последние',btn('group:0','Все операции'))+rows(d.recent.items)}</div></div>`;
+ (page?analytics():'')+`<div class="split"><div>${title('Расходы по категориям',page?'':btn('tab:3','Аналитика'))+donut()}</div><div>${page?title('Крупные расходы')+rows(d.top):title('Последние',btn('tab:1','Все операции'))+rows(d.recent.items)}</div></div>`;
 }
 
 function plans(){
@@ -78,7 +88,9 @@ function plans(){
  '<p class="note">Здесь учитываются только расходы в '+d.currency+'.</p><div class="stack">'+
  (d.budgets.map(b=>{
  const v=d.groups[b.category_id]||0;
- return `<button class="box" data-a="budget:${b.id}"><div class="between"><b>${cat(b.category_id)}</b><small>${money(v,'')} из ${money(b.cents)}</small></div><div class="bar ${v>b.cents?'over':''}"><i style="width:${Math.min(100,v*100/b.cents)}%"></i></div></button>`;
+ const left=b.cents-v;
+ const status=left<0?'Перерасход '+money(-left):left?'Осталось '+money(left):'Лимит исчерпан';
+ return `<button class="box" data-a="budget:${b.id}"><div class="between"><b>${cat(b.category_id)}</b><small>${money(v,'')} из ${money(b.cents)}</small></div><div class="bar ${v>b.cents?'over':''}"><i style="width:${Math.min(100,v*100/b.cents)}%"></i></div><div class="between ${left<0?'warning':''}"><span>${status}</span><b>${Math.floor(v*100/b.cents)}%</b></div></button>`;
  }).join('')||empty('Добавьте лимит на месяц'))+'</div>'+
  title('Накопления',btn('goal','＋ Цель'))+'<div class="list">'+
  (d.goals.map(g=>btn('save:'+g.id,`<b class="name">${esc(g.name)}</b><span class="sum">${money(g.cents,g.currency)}</span>${icon(9)}`,'row')).join('')||empty('Создайте первую цель'))+'</div>'+
@@ -90,9 +102,9 @@ function settings(){
  ['expense','income'].map((k,i)=>title(i?'Категории доходов':'Категории расходов',btn('new:'+k,'＋ Создать'))+'<div class="list">'+cats(k).map(([id,n])=>btn('category:'+id,`<span class="name">${esc(n)}</span>${icon(9)}`,'row')).join('')+'</div>').join('');
 }
 function historyView(){
- return addButtons()+month()+`<form id="filters" class="filters"><input name="search" value="${esc(filters.search)}" placeholder="Поиск по описанию" maxlength="100">
+ return addButtons()+month()+`<form id="filters" class="filters"><input aria-label="Поиск по описанию" name="search" value="${esc(filters.search)}" placeholder="Поиск по описанию" maxlength="100">
  <select aria-label="Тип" name="type">${opts([['','Все типы'],['expense','Расход'],['income','Доход']],filters.type)}</select>
- <select aria-label="Категория" name="category_id">${opts([['','Все категории'],...cats()],filters.category_id)}</select>
+ <select aria-label="Категория" name="category_id">${opts([['','Все категории'],['none','Без категории'],...cats()],filters.category_id)}</select>
  <button class="secondary">Найти</button></form><div id="selected"></div><div id="results"></div>`;
 }
 async function search(more=false){
@@ -148,7 +160,8 @@ const price=(v,c=d.currency)=>`<label>Сумма, ${c}<input class="price" input
 function modal(t,fields,data,remove,submit='Сохранить'){
  sheet.innerHTML=title(t,btn('close','✕','round'))+`<form>${fields}<div class="error" role="alert"></div><button class="primary">${submit}</button></form>`+
  (remove?btn('remove','Удалить','danger'):'');
- sheet.showModal();syncBack();
+ sheet.querySelector('h2').id='modal-title';
+ sheet.showModal();sheet.scrollTop=0;syncBack();
  let key,previous;
  const form=sheet.querySelector('form');
  sheet.oncancel=e=>{if(busy)e.preventDefault()};
@@ -159,7 +172,7 @@ function modal(t,fields,data,remove,submit='Сохранить'){
   try{
    if(typeof data==='function'){sheet.close();await data(body);return}
    if(body.price!==undefined){
-    const m=/^(\d{1,12})(?:[.,](\d{1,2}))?$/.exec(body.price.trim());
+    const m=/^(\d{1,12})(?:[.,](\d{1,2}))?$/.exec(body.price.trim().replace(/[ \u00a0\u202f]/g,''));
     if(!m||!(body.cents=Number(m[1]+(m[2]||'').padEnd(2,'0'))))throw Error('Введите положительную сумму, например 12,50');
     delete body.price;
    }
@@ -184,11 +197,14 @@ async function click(a,id){
  if(a==='close')return sheet.close();
  if(a==='refresh')return refresh();
  if(a==='reset'){filters={};return render()}
- if(a==='day'||a==='group'||a==='tab'){
+ if(a==='expand'){expanded=!expanded;return render()}
+ if(a==='day'||a==='group'||a==='flow'||a==='tab'){
+  expanded=false;
   returnPage=a==='tab'?0:page;
   ++epoch;filters={};
   if(a==='day')filters={type:'expense',day:d.month+'-'+id.padStart(2,'0')};
-  if(a==='group'&&Number(id))filters={category_id:Number(id)};
+  if(a==='group')filters={type:'expense',category_id:Number(id)||'none'};
+  if(a==='flow')filters={type:id};
   page=a==='tab'?Number(id):1;
   render();window.scrollTo(0,0);return;
  }
@@ -235,7 +251,7 @@ document.addEventListener('click',e=>{
 function filter(e){
  if(e.target.id!=='filters')return;
  e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
- filters={...f,day:filters.day,all:filters.all,category_id:Number(f.category_id)};
+ filters={...f,day:filters.day,all:filters.all,category_id:f.category_id==='none'?'none':Number(f.category_id)};
  search().catch(err=>toast(err.message));
 }
 root.onsubmit=filter;
