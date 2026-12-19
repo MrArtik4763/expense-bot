@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import asyncpg
 import bot
 import delivery
+import early_chat
 
 DSN = os.getenv("TEST_DATABASE_URL", "")
 
@@ -60,6 +61,85 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
 
     async def count(self):
         return await self.pool.fetchval("SELECT count(*) FROM transactions")
+
+    async def test_webhook_retry(self):
+        client = AsyncMock()
+        client.set_webhook.side_effect = [TimeoutError(), True]
+        info = client.get_webhook_info.return_value
+        info.last_error_message = None
+        info.url, info.pending_update_count = "https://example.org/webhook", 1
+        with patch.object(bot, "WEBHOOK_URL", "https://example.org/"), patch("asyncio.sleep", new_callable=AsyncMock):
+            await asyncio.wait_for(bot.configure_webhook(client), 2)
+        self.assertEqual(client.set_webhook.await_count, 2)
+        for call in client.set_webhook.await_args_list:
+            self.assertFalse(call.kwargs["drop_pending_updates"])
+            self.assertIn("message", call.kwargs["allowed_updates"])
+
+    async def test_startup_first_start(self):
+        for i, key in enumerate(["inline_keyboard", "keyboard"], 1):
+            await self.send(i, i, "/start")
+            payload = await early_chat.prepare(self.q.ingress, bot, i)
+            send = AsyncMock()
+            await early_chat.deliver(self.pool, i, payload, send)
+            self.assertIn(key, send.await_args.args[0]["reply_markup"])
+            self.assertFalse(await self.q.step())
+
+    async def test_startup_purchase_and_interrupted_reply(self):
+        await self.send(1, 1)
+        intake = self.q.ingress
+        self.assertEqual(await intake.startup.get(), 1)
+        prepared = await asyncio.gather(*(early_chat.prepare(intake, bot, 1) for _ in range(3)))
+        self.assertEqual(sum(bool(x) for x in prepared), 1)
+        payload = next(x for x in prepared if x)
+        self.assertEqual(await self.count(), 1)
+        self.assertEqual(await self.pool.fetchval("SELECT amount_minor FROM transactions"), 220)
+        with self.assertRaises(TimeoutError):
+            await early_chat.deliver(self.pool, 1, payload, AsyncMock(side_effect=TimeoutError))
+        await self.send(1, 1)
+        await self.send(2, 1)
+        self.assertTrue(await self.q.step())
+        self.tg.session.assert_awaited_once()
+        message = self.tg.session.call_args.args[1]
+        self.assertIn("2,20", message.text)
+        self.assertIn("Продукты", message.text)
+        self.assertTrue(message.reply_markup.inline_keyboard[0][0].callback_data.startswith("edit_"))
+        self.assertFalse(await self.q.step())
+        self.assertEqual(await self.count(), 1)
+
+    async def test_startup_respects_dialogs_and_queue_order(self):
+        intake = self.q.ingress
+        await self.send(1, 1, "💰 Доход")
+        await self.send(2, 2, "Кофе 4")
+        self.assertIsNone(await early_chat.prepare(intake, bot, 2))
+        await self.q.step()
+        self.assertIsNone(await early_chat.prepare(intake, bot, 2))
+        await self.pool.execute("UPDATE bot_dialogs SET expires=now()-interval '1 minute'")
+        self.assertIsNone(await early_chat.prepare(intake, bot, 2))
+        while await self.q.step():
+            pass
+        self.assertEqual(await self.count(), 0)
+        await self.send(3, 3, "чехол 15 100")
+        self.assertIsNone(await early_chat.prepare(intake, bot, 3))
+        self.assertEqual(await self.count(), 0)
+
+    async def test_startup_menu_balance_and_keyboard(self):
+        await bot.ensure_user(101)
+        intake = self.q.ingress
+        send = AsyncMock()
+        with patch.multiple(bot, MINI_READY=True, WEBHOOK_URL="https://example.org"):
+            for i, text in enumerate(["/menu", "/app", "/keyboard", "💳 Баланс", "Кофе 4"], 1):
+                await self.send(i, i, text)
+                payload = await early_chat.prepare(intake, bot, i)
+                self.assertIsNotNone(payload)
+                await asyncio.gather(*(early_chat.deliver(self.pool, i, payload, send) for _ in range(2)))
+        self.assertEqual(send.await_count, 5)
+        results = [call.args[0] for call in send.await_args_list]
+        self.assertEqual(results[0]["reply_markup"]["inline_keyboard"][-1],
+                         results[1]["reply_markup"]["inline_keyboard"][0])
+        self.assertTrue(results[2]["reply_markup"]["is_persistent"])
+        self.assertIn("Баланс", results[3]["text"])
+        self.assertIn("Кафе и рестораны", results[4]["text"])
+        self.assertFalse(await self.q.step())
 
     async def test_parallel_replay_and_second_purchase(self):
         await asyncio.gather(*(self.send(10, 10) for _ in range(5)))

@@ -4,11 +4,9 @@ from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.state import State, StatesGroup
 
 
-MAIN_KB = ReplyKeyboardMarkup(keyboard=[
-    [KeyboardButton(text="💸 Расход"), KeyboardButton(text="💰 Доход")],
-    [KeyboardButton(text="💳 Баланс"), KeyboardButton(text="📊 Статистика")],
-    [KeyboardButton(text="📋 Операции"), KeyboardButton(text="⚙️ Меню")],
-], resize_keyboard=True, is_persistent=True, one_time_keyboard=False)
+from early_chat import REPLY_MARKUP
+
+MAIN_KB = ReplyKeyboardMarkup(**REPLY_MARKUP)
 
 # Старая клавиатура оставлена для совместимости с уже открытыми чатами.
 SAVINGS_KB = ReplyKeyboardMarkup(keyboard=[

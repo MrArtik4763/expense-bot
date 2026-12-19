@@ -23,9 +23,9 @@ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Re
 
 
 def launch_keyboard(url):
-    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text="Открыть приложение", web_app=WebAppInfo(url=url.rstrip("/") + "/app/"))]])
+    from aiogram.types import InlineKeyboardMarkup
+    from early_chat import launch_markup
+    return InlineKeyboardMarkup(**launch_markup(url))
 
 
 class Invalid(Exception):

@@ -4,6 +4,7 @@ import os
 import sys
 import miniapp
 import ingress
+import early_chat
 import money
 from decimal import Decimal, ROUND_HALF_UP
 import re
@@ -1230,6 +1231,34 @@ async def choose_price(c, state):
     await process_operation(c.message, name, typ, state, confirmed=(c.from_user.id, name, amount))
 
 
+async def operation_context(uid, description, typ):
+    key = f"manual:{typ}:{label_key(description)}"
+    async with db_connect() as db:
+        cur = await db.execute("""SELECT u.currency, c.id, c.name, r.id FROM users u
+            JOIN categories c ON c.user_id=u.user_id
+            LEFT JOIN rules r ON r.category_id=c.id AND r.user_id=u.user_id AND r.keyword=?
+            WHERE u.user_id=? AND c.type=? ORDER BY c.name""", (key, uid, typ))
+        rows = await cur.fetchall()
+    if rows:
+        currency = rows[0][0]
+        categories = [{"id": row[1], "name": row[2]} for row in rows]
+        match = max((row for row in rows if row[3] is not None), key=lambda row: row[3], default=None)
+        category = match[2] if match else quick_category(description, categories, typ, {})
+    else:
+        categories = await get_categories(uid, typ)
+        currency = (await get_user(uid))["currency"]
+        category = quick_category(description, categories, typ, {})
+    return currency, categories, category
+
+
+async def store_operation(uid, amount, currency, cat, description, typ):
+    txid = await save_transaction(uid, amount, currency, cat["id"], description, typ)
+    message = (f"✅ {'Доход' if typ == 'income' else 'Расход'}: {fmt(amount, currency)}\n"
+               f"📝 {html.escape(description)}\n{CAT_EMOJI.get(cat['name'], '📂')} "
+               f"Категория: {html.escape(cat['name'])}")
+    return txid, message
+
+
 async def process_operation(m, text, typ, state=None, *, confirmed=None):
     if confirmed:
         uid, name, amount = confirmed
@@ -1248,22 +1277,7 @@ async def process_operation(m, text, typ, state=None, *, confirmed=None):
                        else "Не нашёл сумму. Пример: «зарплата 2500»")
         return
     description = name if confirmed else heuristic_description(text, amount, typ)
-    key = f"manual:{typ}:{label_key(description)}"
-    async with db_connect() as db:
-        cur = await db.execute("""SELECT u.currency, c.id, c.name, r.id FROM users u
-            JOIN categories c ON c.user_id=u.user_id
-            LEFT JOIN rules r ON r.category_id=c.id AND r.user_id=u.user_id AND r.keyword=?
-            WHERE u.user_id=? AND c.type=? ORDER BY c.name""", (key, uid, typ))
-        rows = await cur.fetchall()
-    if rows:
-        currency = rows[0][0]
-        categories = [{"id": row[1], "name": row[2]} for row in rows]
-        match = max((row for row in rows if row[3] is not None), key=lambda row: row[3], default=None)
-        category = match[2] if match else quick_category(description, categories, typ, {})
-    else:
-        categories = await get_categories(uid, typ)
-        currency = (await get_user(uid))["currency"]
-        category = quick_category(description, categories, typ, {})
+    currency, categories, category = await operation_context(uid, description, typ)
     if not category:
         if confirmed:
             category = await ai_category(text, categories, typ)
@@ -1273,10 +1287,8 @@ async def process_operation(m, text, typ, state=None, *, confirmed=None):
                 ai_description(text, typ))
     cat = next((c for c in categories if c["name"].lower() == category.lower()), None)
     if cat:
-        txid = await save_transaction(uid, amount, currency, cat["id"], description, typ)
-        await receipt(m, f"✅ {'Доход' if typ == 'income' else 'Расход'}: {fmt(amount, currency)}\n"
-                       f"📝 {html.escape(description)}\n{CAT_EMOJI.get(cat['name'], '📂')} "
-                       f"Категория: {html.escape(cat['name'])}", reply_markup=tx_actions(txid))
+        txid, message = await store_operation(uid, amount, currency, cat, description, typ)
+        await receipt(m, message, reply_markup=tx_actions(txid))
     else:
         if state is None:
             cid = await add_category(uid, category, typ)
@@ -1392,13 +1404,8 @@ async def batch_action(c, uid):
 
 
 def tx_actions(txid, remember=None):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✏️ Изменить", callback_data=f"edit_{txid}")
-    kb.button(text="↩️ Отменить", callback_data=f"undo_{txid}")
-    if remember:
-        kb.button(text="📌 Запомнить для этого названия", callback_data=f"remember_{txid}_{remember}")
-    kb.adjust(2)
-    return kb.as_markup()
+    from aiogram.types import InlineKeyboardMarkup
+    return InlineKeyboardMarkup(**early_chat.transaction_markup(txid, remember))
 
 
 def stats_kb():
@@ -1741,22 +1748,9 @@ async def build_excel(uid, savings_only=False):
 
 
 def main_menu_kb(private=False):
-    kb = InlineKeyboardBuilder()
-    for text, data in [
-        ("💸 Расход", "menu_expense"), ("💰 Доход", "menu_income"),
-        ("💳 Баланс", "menu_balance"), ("📊 Статистика", "menu_stats"),
-        ("📋 Операции", "menu_recent"), ("⌨️ Клавиатура", "menu_keyboard"),
-        ("🏦 Накопления", "menu_savings"), ("🎯 Бюджеты", "menu_budgets"),
-        ("🔁 Регулярные", "menu_recurring"), ("📂 Категории", "menu_categories"),
-        ("🔍 Поиск", "menu_search"), ("📥 Excel", "menu_excel"),
-        ("🔔 Напоминания", "menu_reminders"), ("⚙️ Настройки", "menu_settings"),
-        ("❓ Помощь", "menu_help"),
-    ]:
-        kb.button(text=text, callback_data=data)
-    kb.adjust(2)
-    if private and MINI_READY:
-        kb.row(miniapp.launch_keyboard(WEBHOOK_URL).inline_keyboard[0][0])
-    return kb.as_markup()
+    from aiogram.types import InlineKeyboardMarkup
+    url = WEBHOOK_URL if private and MINI_READY else None
+    return InlineKeyboardMarkup(**early_chat.menu_markup(url))
 
 
 def savings_inline_kb():
@@ -2047,7 +2041,7 @@ async def cmd_help(m: Message):
 
 async def cmd_keyboard(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("Клавиатура включена. Если она скрыта, нажми значок клавиатуры у поля ввода или /menu.",
+    await m.answer(early_chat.KEYBOARD_TEXT,
                    reply_markup=MAIN_KB)
 
 
@@ -2065,11 +2059,10 @@ async def cmd_search(m: Message, state: FSMContext):
     await m.answer("🔍 Введи слово или часть описания операции:", reply_markup=kb.as_markup())
 
 
-async def cmd_balance(m: Message, uid=None):
-    uid = uid or m.from_user.id
+async def balance_text(uid):
     user = await get_user(uid)
     if not user:
-        return await m.answer("Для начала нажми /start.")
+        return None
     totals = await balance_totals(uid)
     data = defaultdict(lambda: {"income": 0, "expense": 0})
     for typ, cur, amount in totals:
@@ -2082,6 +2075,13 @@ async def cmd_balance(m: Message, uid=None):
         inc, exp = data[cur]["income"], data[cur]["expense"]
         text += (f"<b>{cur}</b>: {fmt(money.total([initial, inc, -exp]),cur)}\n"
                  f"   начальный {fmt(initial,cur)} + доходы {fmt(inc,cur)} − расходы {fmt(exp,cur)}\n")
+    return text
+
+
+async def cmd_balance(m: Message, uid=None):
+    text = await balance_text(uid or m.from_user.id)
+    if not text:
+        return await m.answer("Для начала нажми /start.")
     await m.answer(text, reply_markup=MAIN_KB)
 
 
@@ -3180,7 +3180,13 @@ async def telegram_webhook(request):
     if "ingress" in request.app:
         try:
             data = await request.json()
-            await request.app["ingress"].accept(data, now())
+            peer = await request.app["ingress"].accept(data, now())
+            stamp = (data.get("message") or {}).get("date")
+            if type(stamp) is int:
+                log.info("Telegram input job=%s age_s=%d startup=%s", data["update_id"],
+                         max(0, int(time.time()) - stamp), bool(peer))
+            if peer:
+                return web.json_response({"method": "sendChatAction", "chat_id": peer, "action": "typing"})
         except (json.JSONDecodeError, UnicodeDecodeError, ingress.InvalidEnvelope):
             return web.Response(status=400)
         return web.Response(text="OK")
@@ -3310,6 +3316,29 @@ async def start_http(started, **kwargs):
     return runner
 
 
+async def configure_webhook(bot):
+    url = WEBHOOK_URL.rstrip("/") + "/webhook"
+    delay = 2
+    while True:
+        try:
+            await bot.set_webhook(url, drop_pending_updates=False, secret_token=WEBHOOK_SECRET,
+                                  allowed_updates=["message", "callback_query"], request_timeout=10)
+            info = await bot.get_webhook_info(request_timeout=10)
+            if info.url != url:
+                raise RuntimeError("Unexpected webhook URL")
+            error = (info.last_error_message or "").lower()
+            reason = next((key for key in ("timeout", "timed out", "503", "502", "403", "ssl", "refused")
+                           if key in error), "other" if error else "none")
+            log.info("Telegram webhook verified pending=%d last_error_date=%s reason=%s",
+                     info.pending_update_count, info.last_error_date, reason)
+            return
+        except Exception as exc:
+            wait = max(delay, getattr(exc, "retry_after", 0))
+            log.warning("Webhook registration failed: %s retry_in=%s", type(exc).__name__, wait)
+            await asyncio.sleep(wait)
+            delay = min(60, delay * 2)
+
+
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
@@ -3328,20 +3357,19 @@ async def main():
         log.info("PostgreSQL webhook inbox ready")
     try:
         if intake:
+            tasks.append(asyncio.create_task(early_chat.run(intake, sys.modules[__name__])))
             await asyncio.to_thread(load_chat)
         else:
             load_chat()
         bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
         dp = Dispatcher(storage=delivery.DialogStorage() if intake else MemoryStorage())
         dp.include_router(build_router())
-        tasks = [asyncio.create_task(scheduler(bot)), asyncio.create_task(backup_loop(bot))]
+        tasks.extend([asyncio.create_task(scheduler(bot)), asyncio.create_task(backup_loop(bot))])
         if not WEBHOOK_URL:
             await register_commands(bot)
             await bot.delete_webhook(drop_pending_updates=False)
             return await dp.start_polling(bot)
 
-        await bot.set_webhook(f"{WEBHOOK_URL.rstrip('/')}/webhook", drop_pending_updates=False,
-                              secret_token=WEBHOOK_SECRET)
         if intake:
             inbox = delivery.Inbox(pool, bot, dp, intake)
             tasks.extend(asyncio.create_task(inbox.run()) for _ in range(2))
@@ -3349,6 +3377,7 @@ async def main():
             log.info("Chat workers ready main_ms=%d", (time.monotonic() - started) * 1000)
         else:
             runner = await start_http(started, bot=bot, dp=dp)
+        tasks.append(asyncio.create_task(configure_webhook(bot)))
         await register_commands(bot)
         if intake and WEBHOOK_URL.startswith("https://"):
             try:

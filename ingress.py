@@ -57,6 +57,8 @@ class Ingress:
         self.bot_id = bot_id
         self.wake = asyncio.Event()
         self.ready = asyncio.Event()
+        # A bounded hint only. PostgreSQL remains the source of truth.
+        self.startup = asyncio.Queue(maxsize=128)
 
     async def accept(self, data, stamp):
         update_id, peer, message_id = envelope(data)
@@ -75,3 +77,7 @@ class Ingress:
             await db.execute("INSERT INTO bot_jobs(update_id,peer,payload) VALUES($1,$2,$3)",
                              claimed, peer, json.dumps(data, ensure_ascii=False))
         self.wake.set()
+        if not self.ready.is_set() and message_id and not self.startup.full():
+            self.startup.put_nowait(update_id)
+            if data["message"]["chat"].get("type") == "private":
+                return peer
