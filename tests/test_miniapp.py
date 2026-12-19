@@ -66,6 +66,7 @@ class MiniAppTests(unittest.IsolatedAsyncioTestCase):
         replies = await asyncio.gather(*(self.client.post("/webhook", json=data, headers=headers)
                                          for _ in range(5)))
         self.assertTrue(all(r.status == 200 for r in replies))
+        self.assertTrue(all(r.headers.get("X-Inbox-Accepted") == "1" for r in replies))
         actions = [await r.json() for r in replies if r.content_type == "application/json"]
         self.assertEqual(actions, [{"method": "sendChatAction", "chat_id": 101, "action": "typing"}])
         self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM bot_jobs"), 1)

@@ -3185,11 +3185,13 @@ async def telegram_webhook(request):
             if type(stamp) is int:
                 log.info("Telegram input job=%s age_s=%d startup=%s", data["update_id"],
                          max(0, int(time.time()) - stamp), bool(peer))
+            headers = {"X-Inbox-Accepted": "1"}
             if peer:
-                return web.json_response({"method": "sendChatAction", "chat_id": peer, "action": "typing"})
+                return web.json_response({"method": "sendChatAction", "chat_id": peer, "action": "typing"},
+                                         headers=headers)
         except (json.JSONDecodeError, UnicodeDecodeError, ingress.InvalidEnvelope):
             return web.Response(status=400)
-        return web.Response(text="OK")
+        return web.Response(text="OK", headers=headers)
     bot = request.app["bot"]
     dp = request.app["dp"]
     data = await request.json()
@@ -3317,12 +3319,21 @@ async def start_http(started, **kwargs):
 
 
 async def configure_webhook(bot):
+    relay = os.getenv("TELEGRAM_RELAY_URL", "").strip()
     url = WEBHOOK_URL.rstrip("/") + "/webhook"
+    if relay and USE_POSTGRES and re.fullmatch(
+            r"https://(?:[a-z0-9-]+[.][a-z0-9-]+[.]workers[.]dev/webhook|"
+            r"[a-z0-9]+[.]supabase[.]co/functions/v1/money-wealth-wake)", relay):
+        url = relay
+    log.info("Telegram route=%s", "relay" if url == relay else "direct")
+    if USE_POSTGRES and not relay:
+        log.info("Relay verifier SHA256=%s", hashlib.sha256(WEBHOOK_SECRET.encode()).hexdigest())
     delay = 2
     while True:
         try:
             await bot.set_webhook(url, drop_pending_updates=False, secret_token=WEBHOOK_SECRET,
-                                  allowed_updates=["message", "callback_query"], request_timeout=10)
+                                  allowed_updates=["message", "callback_query"], request_timeout=10,
+                                  max_connections=1 if url == relay else 40)
             info = await bot.get_webhook_info(request_timeout=10)
             if info.url != url:
                 raise RuntimeError("Unexpected webhook URL")
